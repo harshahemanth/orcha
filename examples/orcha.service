@@ -1,0 +1,18 @@
+[Unit]
+Description=Orcha persistent agent daemon
+After=network.target
+
+[Service]
+Type=simple
+# Replace these paths and user before installing this unit.
+User=YOUR_USER
+WorkingDirectory=/absolute/path/to/orcha
+ExecStart=/absolute/path/to/orcha/.venv/bin/orcha serve --config /absolute/path/to/orcha/config.json
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

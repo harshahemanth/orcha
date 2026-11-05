@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.orcha</string>
+  <key>ProgramArguments</key><array>
+    <string>/absolute/path/to/orcha/.venv/bin/orcha</string>
+    <string>serve</string><string>--config</string><string>/absolute/path/to/orcha/config.json</string>
+  </array>
+  <key>WorkingDirectory</key><string>/absolute/path/to/orcha</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>3</integer>
+  <key>StandardOutPath</key><string>/absolute/path/to/orcha/.orcha/daemon.log</string>
+  <key>StandardErrorPath</key><string>/absolute/path/to/orcha/.orcha/daemon.log</string>
+</dict></plist>

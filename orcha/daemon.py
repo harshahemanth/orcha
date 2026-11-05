@@ -1,0 +1,275 @@
+import asyncio
+import json
+import time
+import uuid
+from collections import defaultdict, deque
+
+from .model import make_client
+from .runner import AgentRunner, new_agent
+from .store import Store, identifier
+from .tools import Registry, install_local
+from .coordination import install_coordination, deliver_channels
+from .mcp import MCPManager
+from .workflows import Workflows, install_workflows
+from .history import OutputBuffer
+from .permissions import Permissions, PolicyDenied, policy
+from .sandbox import Sandbox
+
+
+class Daemon:
+    def __init__(self, config, client_factory=make_client):
+        self.config = config
+        self.store = Store(config.data_dir)
+        self.client_factory = client_factory
+        self.runners = {}
+        self.stopping = set()
+        self.buffers = defaultdict(OutputBuffer)
+        self.subscribers = set()
+        self.epoch, self.sequence = uuid.uuid4().hex, 0
+        self.permissions = Permissions(self)
+        self.sandbox = Sandbox(self)
+        self.tools = Registry(self)
+        install_local(self.tools)
+        install_coordination(self.tools)
+        self.mcp = MCPManager(self)
+        self.workflows = Workflows(self)
+        install_workflows(self.tools)
+
+    def workdir(self, agent_id):
+        path = self.store.directory("agents", agent_id) / "work"
+        path.mkdir(exist_ok=True, mode=0o700)
+        if path.is_symlink():
+            raise PolicyDenied("Agent workspace cannot be a symbolic link")
+        return path
+
+    def public(self, state):
+        return {key: state.get(key) for key in ("id", "kind", "status", "hand", "error", "wake_at", "created_at", "revision")} | {
+            "model": self.config.model.override(state["model"]).model,
+            "model_provider": self.config.model.override(state["model"]).provider,
+            "pending_messages": len(state["inbox"]), "turn_count": len(state["turns"]),
+            "skill": (state.get("skill") or {}).get("name"),
+            "permissions": self.permissions.public(state),
+        }
+
+    def who(self):
+        return [self.public(state) for state in self.store.all("agents")]
+
+    def queue(self):
+        return [agent for agent in self.who() if agent["status"] in ("Blocked", "Error", "Done", "Refused")]
+
+    def publish(self, agent_id, event, data):
+        self.sequence += 1
+        item = {"id": f"{self.epoch}:{self.sequence}", "agent": agent_id, "event": event, "data": data, "time": time.time()}
+        if agent_id:
+            self.buffers[agent_id].append(item)
+        for queue in tuple(self.subscribers):
+            if queue.full():
+                # Force an authoritative snapshot; never backpressure an agent.
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait({"event": "resync"})
+            else:
+                queue.put_nowait(item)
+
+    def snapshot(self):
+        return {"event": "snapshot", "agents": self.who(), "queue": self.queue(),
+                "buffers": {key: list(value) for key, value in self.buffers.items()},
+                "workflows": self.store.all("workflows")}
+
+    async def start(self):
+        await self.sandbox.start()
+        await self.mcp.start()
+        for state in self.store.all("agents"):
+            if "permissions" not in state:
+                state = self.store.update("agents", state["id"], "permissions_migrated",
+                                          lambda s: s.update(permissions=policy(self.config.permissions), parent_id=None))
+            # Reconstruct recent committed output from the untruncated archive.
+            history = deque(maxlen=1000)
+            archive = self.store.directory("agents", state["id"]) / "archive.jsonl"
+            with archive.open() as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    if record["event"] == "turn":
+                        names = {}
+                        for message in record["data"]["messages"]:
+                            for call in message.get("tool_calls", []):
+                                names[call["id"]] = call["function"]["name"]
+                            if message["role"] in ("assistant", "user") and message.get("content"):
+                                history.append(("history", message))
+                            elif message["role"] == "tool":
+                                history.append(("tool_result", {"name": names.get(message["tool_call_id"], "tool"), "result": json.loads(message["content"])}))
+            for event, data in history:
+                self.publish(state["id"], event, data)
+            for message in (state["pending"] or {}).get("inputs", []):
+                self.publish(state["id"], "history", message)
+            for message in state["inbox"]:
+                self.publish(state["id"], "history", {"role": "user", "content": f"[{message['sender']}] {message['text']}"})
+            self.ensure_runner(state["id"])
+        deliver_channels(self)
+        await self.workflows.start()
+
+    def ensure_runner(self, agent_id):
+        if agent_id in self.stopping:
+            return
+        runner = self.runners.get(agent_id)
+        if runner is None or runner.task.done():
+            runner = self.runners[agent_id] = AgentRunner(self, agent_id)
+            runner.task = asyncio.create_task(runner.run(), name="agent:" + agent_id)
+        runner.wake.set()
+
+    def spawn(self, name, prompt="", message="", kind="named", model=None, skill=None, operation_id=None, permissions=None, parent_id=None):
+        identifier(name)
+        if kind not in ("named", "task"):
+            raise ValueError("kind must be named or task")
+        self.config.model.override(model)
+        existing = [s for s in self.store.all("agents") if s["id"] == name]
+        if existing:
+            if operation_id and existing[0].get("spawn_operation") == operation_id:
+                return self.public(existing[0])
+            raise ValueError("Agent already exists: " + name)
+        if len(self.store.all("agents")) >= self.config.max_agents:
+            raise PolicyDenied("Agent limit reached; the operator can adjust max_agents in config")
+        if parent_id:
+            parent = self.store.get("agents", parent_id)
+            if model and set(model) - {"model"}:
+                raise PolicyDenied("Agents may select a model name, but cannot change providers, endpoints, or credentials")
+            model = {**parent["model"], **(model or {})}
+            permissions = parent.get("permissions", self.config.permissions)
+        bundle = None
+        if skill:
+            if skill not in self.config.skills:
+                raise ValueError("Unknown skill: " + skill)
+            bundle = {**self.config.skills[skill], "name": skill}
+        state = new_agent(name, prompt, model, kind, bundle)
+        state.update(permissions=policy(permissions if permissions is not None else self.config.permissions), parent_id=parent_id)
+        state["spawn_operation"] = operation_id
+        sender = "agent:" + parent_id if parent_id else "operator"
+        if message:
+            state["inbox"] = [{"id": uuid.uuid4().hex, "sender": sender, "text": message}]
+            state["status"] = "Running"
+        state = self.store.commit("agents", name, state, "spawn")
+        self.workdir(name)
+        if message:
+            self.publish(name, "history", {"role": "user", "content": f"[{sender}] " + message})
+        self.publish(name, "status", self.public(state))
+        self.ensure_runner(name)
+        return self.public(state)
+
+    def message(self, agent_id, text, sender=None, message_id=None):
+        if not isinstance(text, str) or len(text.encode()) > 400000:
+            raise ValueError("Message limit is 400 KiB")
+        human = sender is None
+        sender = "operator" if human else sender
+        message_id = message_id or uuid.uuid4().hex
+        state = self.store.get("agents", agent_id)
+        if message_id in state["seen"]:
+            return self.public(state)
+        if len(state["inbox"]) >= 256 or sum(len(m["text"].encode()) for m in state["inbox"]) + len(text.encode()) > 4 * 1024 * 1024:
+            raise PolicyDenied("Agent inbox is full; process pending messages before sending more")
+        state["seen"].append(message_id)
+        state["inbox"].append({"id": message_id, "sender": sender, "text": text})
+        if human and (not state["hand"] or state["hand"]["kind"] not in ("uncertain_tool", "permission", "permission_denied")):
+            state.update(hand=None, error=None, status="Running", wake_at=None)
+        elif state["status"] == "Sleeping":
+            state.update(status="Running", wake_at=None)
+        state = self.store.commit("agents", agent_id, state, "message", state["inbox"][-1])
+        self.publish(agent_id, "history", {"role": "user", "content": f"[{sender}] {text}"})
+        self.publish(agent_id, "status", self.public(state))
+        self.ensure_runner(agent_id)
+        return self.public(state)
+
+    def wake_agent(self, agent_id):
+        state = self.store.get("agents", agent_id)
+        if state["hand"] and state["hand"]["kind"] in ("uncertain_tool", "permission", "permission_denied"):
+            raise ValueError("Resolve the pending tool in the attention panel before waking")
+        state = self.store.update("agents", agent_id, "wake", lambda s: s.update(status="Running", hand=None, error=None, wake_at=None))
+        self.publish(agent_id, "status", self.public(state))
+        self.ensure_runner(agent_id)
+        return self.public(state)
+
+    def set_model(self, agent_id, model):
+        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+            raise ValueError("Choose a model name between 1 and 256 characters")
+        state = self.store.get("agents", agent_id)
+        override = {**state["model"], "model": model.strip()}
+        self.config.model.override(override)
+        state = self.store.update("agents", agent_id, "model_changed", lambda s: s.update(model=override), {"model": model.strip()})
+        self.publish(agent_id, "status", self.public(state))
+        return self.public(state)
+
+    def set_permissions(self, agent_id, values):
+        updated = policy(values)
+        self.store.get("agents", agent_id)
+        family = [s for s in self.store.all("agents") if agent_id in {a["id"] for a in self.permissions.chain(s)}]
+        if any(s["status"] == "Running" or (s.get("pending") or {}).get("intent") for s in family):
+            raise ValueError("Stop this agent and running descendants, and resolve interrupted tools, before changing permissions")
+        family_ids = {s["id"] for s in family}
+        if any(w["owner"] in family_ids and any(step["status"] == "gating" for step in w["steps"]) for w in self.store.all("workflows")):
+            raise ValueError("Wait for the family's workflow gates to finish before changing permissions")
+        state = self.store.update("agents", agent_id, "permissions_changed", lambda s: s.update(permissions=updated), {"policy": updated, "actor": "operator"})
+        for member in family:
+            self.publish(member["id"], "status", self.public(self.store.get("agents", member["id"])))
+        return self.public(state)
+
+    async def stop(self, agent_id):
+        state = self.store.update("agents", agent_id, "stopped", lambda s: s.update(status="Done", wake_at=None))
+        self.publish(agent_id, "status", self.public(state))
+        self.stopping.add(agent_id)
+        runner = self.runners.get(agent_id)
+        try:
+            if runner:
+                runner.task.cancel()
+                await asyncio.gather(runner.task, return_exceptions=True)
+        finally:
+            self.stopping.discard(agent_id)
+        state = self.store.get("agents", agent_id)
+        if state["status"] == "Running":
+            self.ensure_runner(agent_id)
+        return self.public(state)
+
+    def answer(self, agent_id, text, action=None, request_id=None):
+        state = self.store.get("agents", agent_id)
+        pending = state["pending"]
+        permission = (pending or {}).get("permission")
+        if permission:
+            if request_id != permission["request_id"]:
+                raise ValueError("Approval request changed; review the current tool call before answering")
+            options = ("approve", "deny") if permission["decision"] == "requested" else ("retry", "skip")
+            if action not in options:
+                raise ValueError("Permission request requires action=" + " or action=".join(options))
+            def resolve_permission(s):
+                if action in ("deny", "skip"):
+                    s["pending"]["receipts"][permission["id"]] = {"denied": True, "operator_resolution": text}
+                    s["pending"]["permission"] = None
+                elif action == "approve":
+                    s["pending"]["permission"].update(decision="approved", expires_at=time.time() + 600)
+                else:
+                    s["pending"]["permission"] = None
+                s["hand"] = None
+            self.store.update("agents", agent_id, "permission_resolved", resolve_permission,
+                              {"action": action, "operation": permission["operation"], "request_id": request_id, "text": text, "actor": "operator"})
+        elif action in ("approve", "deny") or request_id:
+            raise ValueError("There is no matching permission request to resolve")
+        if pending and pending.get("intent"):
+            if action not in ("retry", "skip"):
+                raise ValueError("Interrupted tool requires action=retry or action=skip")
+            intent = pending["intent"]
+            def resolve(s):
+                if action == "skip":
+                    s["pending"]["receipts"][intent["id"]] = {"operator_resolution": text, "skipped": True}
+                s["pending"]["intent"] = None
+                s["hand"] = None
+            self.store.update("agents", agent_id, "tool_resolved", resolve, {"action": action, "text": text, "intent": intent})
+        return self.message(agent_id, text)
+
+    async def close(self):
+        if self.workflows:
+            await self.workflows.close()
+        tasks = [runner.task for runner in self.runners.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self.mcp:
+            await self.mcp.close()
+        self.sandbox.client_dir.cleanup()
+        self.store.close()

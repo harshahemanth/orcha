@@ -1,0 +1,65 @@
+{
+  "data_dir": ".orcha",
+  "host": "127.0.0.1",
+  "port": 7331,
+  "model": {
+    "provider": "ollama",
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key": "",
+    "model": "qwen3:4b",
+    "stall_seconds": 45,
+    "total_seconds": 600,
+    "retries": 2,
+    "context_tokens": 32768,
+    "max_tokens": 2048
+  },
+  "mcp_servers": {},
+  "skills": {
+    "reader": {
+      "system_prompt": "Investigate carefully. Ask the operator for decisions you cannot make.",
+      "mcp_servers": [],
+      "allowed_tools": [
+        "read_file",
+        "search_files",
+        "who",
+        "send_message",
+        "raise_hand",
+        "sleep_until",
+        "workflow_decide"
+      ]
+    },
+    "orchestrator": {
+      "system_prompt": "Coordinate a small team. Offer work, monitor status with who, and surface decisions to the operator. Preserve agent autonomy.",
+      "mcp_servers": [],
+      "allowed_tools": [
+        "who",
+        "spawn_agent",
+        "send_message",
+        "subscribe_channel",
+        "post_channel",
+        "raise_hand",
+        "sleep_until",
+        "complete",
+        "workflow_create",
+        "workflow_decide",
+        "workflows"
+      ]
+    }
+  },
+  "sandbox": {
+    "image": "python:3.12-alpine",
+    "memory_mb": 256,
+    "pids": 64,
+    "cpus": 1,
+    "timeout": 60
+  },
+  "permissions": {
+    "files": "read-write",
+    "shell": "sandbox",
+    "mcp": "ask",
+    "spawn": true,
+    "peers": null,
+    "tools": {}
+  },
+  "max_agents": 32
+}

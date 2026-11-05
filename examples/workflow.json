@@ -1,0 +1,22 @@
+{
+  "id": "review",
+  "owner": "orchestrator",
+  "steps": [
+    {
+      "id": "investigate",
+      "agent": "researcher",
+      "description": "Offer: investigate the issue, then record your findings. You may decline.",
+      "gate": {
+        "tool": "read_file",
+        "args": {"path": "ready.txt"},
+        "predicate": {"path": "text", "op": "contains", "value": "ready"}
+      }
+    },
+    {
+      "id": "review",
+      "task": {"prompt": "Review the investigation. Ask its agent for the findings if needed."},
+      "description": "Offer: independently review the findings. Record done only when finished."
+    }
+  ],
+  "edges": [["investigate", "review"]]
+}
