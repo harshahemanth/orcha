@@ -68,7 +68,8 @@ class Permissions:
             p = policy(ancestor.get("permissions", self.daemon.config.permissions))
             skill = ancestor.get("skill") or {}
             allowed = skill.get("allowed_tools")
-            if allowed is not None and tool.name not in allowed or tool.server and tool.server not in skill.get("mcp_servers", []):
+            servers = set(skill.get("mcp_servers", [])) | set(ancestor.get("mcp_servers") or [])
+            if allowed is not None and tool.name not in allowed or tool.server and tool.server not in servers:
                 return "deny"
             if (tool.name == "write_file" and p["files"] == "read-only"
                     or tool.name == "run_shell" and p["shell"] == "deny"
@@ -91,7 +92,7 @@ class Permissions:
         scope = [{"id": s["id"], "policy": s.get("permissions", self.daemon.config.permissions), "skill": s.get("skill")} for s in self.chain(state)]
         fingerprint = digest({"agent": agent, "operation": operation, "tool": tool.name, "args": args,
                               "schema": tool.parameters, "scope": scope, "sandbox": self.daemon.config.sandbox,
-                              "server": self.daemon.config.mcp_servers.get(tool.server)})
+                              "server": self.daemon.mcp.config_for(tool.server) if tool.server and getattr(self.daemon, "mcp", None) else None})
         audit = {"operation": operation, "tool": tool.name, "decision": action, "fingerprint": fingerprint}
         if action == "deny":
             self.audit(agent, "permission_denied", audit)

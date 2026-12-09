@@ -14,6 +14,8 @@ from .workflows import Workflows, install_workflows
 from .history import OutputBuffer
 from .permissions import Permissions, PolicyDenied, policy
 from .sandbox import Sandbox
+from .schedules import Schedules
+from .notifications import Notifications
 
 
 class Daemon:
@@ -34,6 +36,8 @@ class Daemon:
         self.mcp = MCPManager(self)
         self.workflows = Workflows(self)
         install_workflows(self.tools)
+        self.notifications = Notifications(self)
+        self.schedules = Schedules(self)
 
     def workdir(self, agent_id):
         path = self.store.directory("agents", agent_id) / "work"
@@ -43,7 +47,8 @@ class Daemon:
         return path
 
     def public(self, state):
-        return {key: state.get(key) for key in ("id", "kind", "status", "hand", "error", "wake_at", "created_at", "revision")} | {
+        return {key: state.get(key) for key in ("id", "kind", "status", "hand", "error", "wake_at", "created_at", "revision", "last_active", "archived_at")} | {
+            "paused": bool(state.get("paused")), "archived": bool(state.get("archived")), "mcp_servers": state.get("mcp_servers") or [],
             "model": self.config.model.override(state["model"]).model,
             "model_provider": self.config.model.override(state["model"]).provider,
             "pending_messages": len(state["inbox"]), "turn_count": len(state["turns"]),
@@ -55,13 +60,15 @@ class Daemon:
         return [self.public(state) for state in self.store.all("agents")]
 
     def queue(self):
-        return [agent for agent in self.who() if agent["status"] in ("Blocked", "Error", "Done", "Refused")]
+        return [agent for agent in self.who() if agent["status"] in ("Blocked", "Error", "Done", "Refused") and not agent["archived"]]
 
     def publish(self, agent_id, event, data):
         self.sequence += 1
         item = {"id": f"{self.epoch}:{self.sequence}", "agent": agent_id, "event": event, "data": data, "time": time.time()}
         if agent_id:
             self.buffers[agent_id].append(item)
+        if event == "status" and agent_id and getattr(self, "notifications", None):
+            self.notifications.observe(data)
         for queue in tuple(self.subscribers):
             if queue.full():
                 # Force an authoritative snapshot; never backpressure an agent.
@@ -74,7 +81,8 @@ class Daemon:
     def snapshot(self):
         return {"event": "snapshot", "agents": self.who(), "queue": self.queue(),
                 "buffers": {key: list(value) for key, value in self.buffers.items()},
-                "workflows": self.store.all("workflows")}
+                "workflows": self.store.all("workflows"), "schedules": self.schedules.all(),
+                "notifications": self.notifications.items()}
 
     async def start(self):
         await self.sandbox.start()
@@ -107,6 +115,7 @@ class Daemon:
             self.ensure_runner(state["id"])
         deliver_channels(self)
         await self.workflows.start()
+        await self.schedules.start()
 
     def ensure_runner(self, agent_id):
         if agent_id in self.stopping:
@@ -129,12 +138,14 @@ class Daemon:
             raise ValueError("Agent already exists: " + name)
         if len(self.store.all("agents")) >= self.config.max_agents:
             raise PolicyDenied("Agent limit reached; the operator can adjust max_agents in config")
+        inherited_mcp = []
         if parent_id:
             parent = self.store.get("agents", parent_id)
             if model and set(model) - {"model"}:
                 raise PolicyDenied("Agents may select a model name, but cannot change providers, endpoints, or credentials")
             model = {**parent["model"], **(model or {})}
             permissions = parent.get("permissions", self.config.permissions)
+            inherited_mcp = list(parent.get("mcp_servers") or [])
         bundle = None
         if skill:
             if skill not in self.config.skills:
@@ -142,6 +153,7 @@ class Daemon:
             bundle = {**self.config.skills[skill], "name": skill}
         state = new_agent(name, prompt, model, kind, bundle)
         state.update(permissions=policy(permissions if permissions is not None else self.config.permissions), parent_id=parent_id)
+        state["mcp_servers"] = inherited_mcp if parent_id else []
         state["spawn_operation"] = operation_id
         sender = "agent:" + parent_id if parent_id else "operator"
         if message:
@@ -162,13 +174,17 @@ class Daemon:
         sender = "operator" if human else sender
         message_id = message_id or uuid.uuid4().hex
         state = self.store.get("agents", agent_id)
+        if state.get("archived"):
+            raise PolicyDenied(f"{agent_id} is archived; restore it from the Archive page first")
         if message_id in state["seen"]:
             return self.public(state)
         if len(state["inbox"]) >= 256 or sum(len(m["text"].encode()) for m in state["inbox"]) + len(text.encode()) > 4 * 1024 * 1024:
             raise PolicyDenied("Agent inbox is full; process pending messages before sending more")
         state["seen"].append(message_id)
         state["inbox"].append({"id": message_id, "sender": sender, "text": text})
-        if human and (not state["hand"] or state["hand"]["kind"] not in ("uncertain_tool", "permission", "permission_denied")):
+        if state.get("paused"):
+            pass  # Queued; a paused agent starts work only when resumed.
+        elif human and (not state["hand"] or state["hand"]["kind"] not in ("uncertain_tool", "permission", "permission_denied")):
             state.update(hand=None, error=None, status="Running", wake_at=None)
         elif state["status"] == "Sleeping":
             state.update(status="Running", wake_at=None)
@@ -180,6 +196,10 @@ class Daemon:
 
     def wake_agent(self, agent_id):
         state = self.store.get("agents", agent_id)
+        if state.get("archived"):
+            raise ValueError("Restore this agent from the Archive before waking it")
+        if state.get("paused"):
+            return self.resume(agent_id)
         if state["hand"] and state["hand"]["kind"] in ("uncertain_tool", "permission", "permission_denied"):
             raise ValueError("Resolve the pending tool in the attention panel before waking")
         state = self.store.update("agents", agent_id, "wake", lambda s: s.update(status="Running", hand=None, error=None, wake_at=None))
@@ -212,7 +232,7 @@ class Daemon:
         return self.public(state)
 
     async def stop(self, agent_id):
-        state = self.store.update("agents", agent_id, "stopped", lambda s: s.update(status="Done", wake_at=None))
+        state = self.store.update("agents", agent_id, "stopped", lambda s: s.update(status="Done", wake_at=None, paused=False))
         self.publish(agent_id, "status", self.public(state))
         self.stopping.add(agent_id)
         runner = self.runners.get(agent_id)
@@ -225,6 +245,70 @@ class Daemon:
         state = self.store.get("agents", agent_id)
         if state["status"] == "Running":
             self.ensure_runner(agent_id)
+        return self.public(state)
+
+    async def halt(self, agent_id):
+        """Cancel an in-flight turn. Its durable pending state resumes later."""
+        self.stopping.add(agent_id)
+        runner = self.runners.get(agent_id)
+        try:
+            if runner:
+                runner.task.cancel()
+                await asyncio.gather(runner.task, return_exceptions=True)
+        finally:
+            self.stopping.discard(agent_id)
+
+    async def pause(self, agent_id):
+        state = self.store.get("agents", agent_id)
+        if state.get("paused"):
+            return self.public(state)
+        state = self.store.update("agents", agent_id, "paused", lambda s: s.update(paused=True, status="Paused", wake_at=None), {"from": state["status"], "actor": "operator"})
+        self.publish(agent_id, "status", self.public(state))
+        await self.halt(agent_id)
+        return self.public(self.store.get("agents", agent_id))
+
+    def resume(self, agent_id):
+        state = self.store.get("agents", agent_id)
+        if state.get("archived"):
+            raise ValueError("Restore this agent from the Archive first")
+        def change(s):
+            s["paused"] = False
+            if s["hand"]:
+                s["status"] = "Blocked"
+            elif s["inbox"] or (s.get("pending") and not (s["pending"] or {}).get("intent")):
+                s["status"] = "Running"
+            else:
+                s["status"] = "Sleeping"
+        state = self.store.update("agents", agent_id, "resumed", change, {"actor": "operator"})
+        self.publish(agent_id, "status", self.public(state))
+        self.ensure_runner(agent_id)
+        return self.public(state)
+
+    async def archive(self, agent_id):
+        await self.pause(agent_id)
+        state = self.store.update("agents", agent_id, "archived", lambda s: s.update(archived=True, archived_at=time.time()), {"actor": "operator"})
+        for schedule in self.schedules.all():
+            if schedule["agent"] == agent_id and schedule["enabled"]:
+                self.schedules.update(schedule["id"], {"enabled": False})
+        self.publish(agent_id, "status", self.public(state))
+        return self.public(state)
+
+    def unarchive(self, agent_id):
+        state = self.store.update("agents", agent_id, "unarchived", lambda s: s.update(archived=False, archived_at=None), {"actor": "operator"})
+        self.publish(agent_id, "status", self.public(state))
+        return self.resume(agent_id)
+
+    def set_mcp(self, agent_id, servers):
+        if not isinstance(servers, list) or any(not isinstance(n, str) for n in servers):
+            raise ValueError("servers must be a list of MCP server names")
+        unknown = set(servers) - set(self.mcp.configs())
+        if unknown:
+            raise ValueError("Unknown MCP server: " + ", ".join(sorted(unknown)))
+        state = self.store.get("agents", agent_id)
+        if state["status"] == "Running" or (state.get("pending") or {}).get("intent"):
+            raise ValueError("Pause or stop this agent before changing its MCP servers")
+        state = self.store.update("agents", agent_id, "mcp_changed", lambda s: s.update(mcp_servers=sorted(set(servers))), {"servers": servers, "actor": "operator"})
+        self.publish(agent_id, "status", self.public(state))
         return self.public(state)
 
     def answer(self, agent_id, text, action=None, request_id=None):
@@ -247,7 +331,8 @@ class Daemon:
                     s["pending"]["permission"] = None
                 s["hand"] = None
             self.store.update("agents", agent_id, "permission_resolved", resolve_permission,
-                              {"action": action, "operation": permission["operation"], "request_id": request_id, "text": text, "actor": "operator"})
+                              {"action": action, "operation": permission["operation"], "request_id": request_id, "text": text, "actor": "operator",
+                               "tool": permission.get("name"), "args": permission.get("args")})
         elif action in ("approve", "deny") or request_id:
             raise ValueError("There is no matching permission request to resolve")
         if pending and pending.get("intent"):
@@ -263,6 +348,7 @@ class Daemon:
         return self.message(agent_id, text)
 
     async def close(self):
+        await self.schedules.close()
         if self.workflows:
             await self.workflows.close()
         tasks = [runner.task for runner in self.runners.values()]

@@ -132,34 +132,112 @@ class StdioClient:
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
 
+SERVER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+
+
+def server_config(value):
+    """Validate an operator-supplied stdio MCP server definition."""
+    if not isinstance(value, dict) or set(value) - {"command", "args", "env", "cwd", "timeout", "trusted"}:
+        raise ValueError("MCP server needs command, and optionally args, env, cwd and timeout")
+    if not isinstance(value.get("command"), str) or not value["command"].strip():
+        raise ValueError("MCP server command is required")
+    args = value.get("args", [])
+    if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+        raise ValueError("MCP args must be a list of strings")
+    env = value.get("env", {})
+    if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()):
+        raise ValueError("MCP env must map names to string values")
+    if value.get("cwd") is not None and not isinstance(value["cwd"], str):
+        raise ValueError("MCP cwd must be a path")
+    timeout = value.get("timeout", 30)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 300:
+        raise ValueError("MCP timeout must be 1–300 seconds")
+    if value.get("trusted") is not True:
+        raise ValueError("Confirm that you trust this MCP server: it runs on this computer with your user's access")
+    return {"command": value["command"].strip(), "args": args, "env": env, "cwd": value.get("cwd") or None, "timeout": timeout, "trusted": True}
+
+
 class MCPManager:
     def __init__(self, daemon):
         self.daemon = daemon
-        self.clients, self.errors = {}, {}
+        self.clients, self.errors, self.tool_counts = {}, {}, {}
+        self.path = daemon.store.root / "mcp_servers.json"
+        self.added = self.load_added()
+
+    def load_added(self):
+        try:
+            value = json.loads(self.path.read_text())
+            return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_added(self):
+        from .store import atomic_json
+        atomic_json(self.path, self.added)
+
+    def configs(self):
+        return {**self.added, **self.daemon.config.mcp_servers}
+
+    def config_for(self, name):
+        return self.configs().get(name)
+
+    def status(self):
+        return [{"name": name, "source": "config" if name in self.daemon.config.mcp_servers else "added",
+                 "command": " ".join([config.get("command", "")] + list(config.get("args", []))),
+                 "connected": name in self.clients and name not in self.errors, "error": self.errors.get(name),
+                 "tools": sorted(t.name for t in self.daemon.tools.entries.values() if t.server == name)}
+                for name, config in sorted(self.configs().items())]
+
+    async def connect(self, name, config):
+        client = self.clients[name] = StdioClient(config)
+        self.errors.pop(name, None)
+        try:
+            discovered = await client.start()
+            entries = []
+            for remote in discovered:
+                tool_name = "mcp_" + name + "_" + remote["name"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tool_name):
+                    raise MCPError("Invalid or overlong MCP tool name: " + tool_name)
+                def handler_for(remote_name):
+                    async def call(agent, op, **arguments):
+                        return await client.request("tools/call", {"name": remote_name, "arguments": arguments})
+                    return call
+                entries.append(Tool(tool_name, remote.get("description", tool_name), remote["inputSchema"], handler_for(remote["name"]), False, name))
+            if len({t.name for t in entries}) != len(entries) or any(t.name in self.daemon.tools.entries for t in entries):
+                raise MCPError("Duplicate MCP tool names")
+            for entry in entries:
+                self.daemon.tools.add(entry)
+        except Exception as exc:
+            self.errors[name] = f"{type(exc).__name__}: {exc}"
+            await client.close()
 
     async def start(self):
-        async def connect(name, config):
-            client = self.clients[name] = StdioClient(config)
-            try:
-                discovered = await client.start()
-                entries = []
-                for remote in discovered:
-                    tool_name = "mcp_" + name + "_" + remote["name"]
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tool_name):
-                        raise MCPError("Invalid or overlong MCP tool name: " + tool_name)
-                    def handler_for(remote_name):
-                        async def call(agent, op, **arguments):
-                            return await client.request("tools/call", {"name": remote_name, "arguments": arguments})
-                        return call
-                    entries.append(Tool(tool_name, remote.get("description", tool_name), remote["inputSchema"], handler_for(remote["name"]), False, name))
-                if len({t.name for t in entries}) != len(entries) or any(t.name in self.daemon.tools.entries for t in entries):
-                    raise MCPError("Duplicate MCP tool names")
-                for entry in entries:
-                    self.daemon.tools.add(entry)
-            except Exception as exc:
-                self.errors[name] = f"{type(exc).__name__}: {exc}"
-                await client.close()
-        await asyncio.gather(*(connect(name, config) for name, config in self.daemon.config.mcp_servers.items()))
+        await asyncio.gather(*(self.connect(name, config) for name, config in self.configs().items()))
+
+    async def add_server(self, name, config):
+        if not isinstance(name, str) or not SERVER_NAME.fullmatch(name):
+            raise ValueError("MCP server name: 1–32 letters, digits, _ or -, starting with a letter or digit")
+        if name in self.configs():
+            raise ValueError("An MCP server with that name already exists")
+        config = server_config(config)
+        self.added[name] = config
+        self.save_added()
+        await self.connect(name, config)
+        return next(s for s in self.status() if s["name"] == name)
+
+    async def remove_server(self, name):
+        if name in self.daemon.config.mcp_servers:
+            raise ValueError("This server is defined in config.json; remove it there")
+        if name not in self.added:
+            raise KeyError(name)
+        client = self.clients.pop(name, None)
+        self.daemon.tools.remove_server(name)
+        self.errors.pop(name, None)
+        del self.added[name]
+        self.save_added()
+        if client:
+            await client.close()
+        return {"name": name, "removed": True}
 
     async def close(self):
         await asyncio.gather(*(client.close() for client in self.clients.values()))

@@ -59,6 +59,10 @@ class Registry:
         check_refs(tool.parameters)
         self.entries[tool.name] = tool
 
+    def remove_server(self, server):
+        for name in [n for n, t in self.entries.items() if t.server == server]:
+            del self.entries[name]
+
     def permitted(self, state, tool):
         return self.daemon.permissions.action(state, tool) != "deny"
 
@@ -150,9 +154,10 @@ class Files:
         finally:
             os.close(parent)
 
-    def write(self, path, content):
-        if len(content.encode()) > 1024 * 1024:
-            raise ValueError("write_file limit is 1 MiB")
+    def write(self, path, content, limit=1024 * 1024):
+        data = content if isinstance(content, bytes) else content.encode()
+        if len(data) > limit:
+            raise ValueError(f"write_file limit is {limit // (1024 * 1024)} MiB")
         parent, name = self.parent(path, create=True)
         temp = ".orcha-" + uuid.uuid4().hex
         try:
@@ -160,18 +165,84 @@ class Files:
                 raise PermissionError("Symlink targets are forbidden")
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
             with os.fdopen(fd, "wb") as stream:
-                stream.write(content.encode())
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
             os.fsync(parent)
-            return {"path": path, "bytes": len(content.encode())}
+            return {"path": path, "bytes": len(data)}
         finally:
             try:
                 os.unlink(temp, dir_fd=parent)
             except FileNotFoundError:
                 pass
             os.close(parent)
+
+    def upload(self, filename, data, limit=10 * 1024 * 1024):
+        """Save an operator attachment under uploads/ without overwriting anything."""
+        import re
+        name = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(str(filename)).name).strip(" .")[:120] or "attachment"
+        if len(data) > limit:
+            raise ValueError(f"Attachments are limited to {limit // (1024 * 1024)} MiB each")
+        stem, dot, ext = name.rpartition(".") if "." in name[1:] else (name, "", "")
+        for n in range(1000):
+            candidate = "uploads/" + (name if n == 0 else f"{stem} ({n}){dot}{ext}")
+            try:
+                parent, leaf = self.parent(candidate)
+                try:
+                    os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                    continue
+                except FileNotFoundError:
+                    break
+                finally:
+                    os.close(parent)
+            except FileNotFoundError:
+                break  # uploads/ does not exist yet
+        else:
+            raise ValueError("Too many files with this name")
+        return self.write(candidate, data, limit)
+
+    def raw(self, path, limit=32 * 1024 * 1024):
+        """Bytes of one regular file in the workspace, for operator download."""
+        import stat
+        parent, name = self.parent(path)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise PermissionError("Only regular files with one hard link can be read")
+                if info.st_size > limit:
+                    raise ValueError(f"Artifact exceeds the {limit // (1024 * 1024)} MiB download limit")
+                return stream.read(limit + 1)[:limit]
+        finally:
+            os.close(parent)
+
+    def listing(self, limit=2000):
+        """Regular files the agent produced in its workspace, newest first. Symlinks are skipped."""
+        import stat
+        entries, scanned, truncated = [], 0, False
+        for directory, dirs, names, fd in os.fwalk(self.root, follow_symlinks=False):
+            dirs.sort()
+            for name in sorted(names):
+                scanned += 1
+                if scanned > 10000 or len(entries) >= limit:
+                    truncated = True
+                    break
+                if name.startswith(".orcha-"):
+                    continue  # in-progress atomic write
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                path = str((Path(directory) / name).relative_to(self.root))
+                entries.append({"path": path, "bytes": info.st_size, "modified": info.st_mtime, "uploaded": path.startswith("uploads/")})
+            if truncated:
+                break
+        entries.sort(key=lambda e: (-e["modified"], e["path"]))
+        return {"artifacts": entries, "truncated": truncated}
 
     def search(self, query, pattern="*", limit=100):
         limit = max(1, min(limit, 500))

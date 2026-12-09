@@ -1,18 +1,24 @@
 import asyncio
+import time
 import hmac
 import ipaddress
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .daemon import Daemon
 from .model import discover_models
+from .tools import Files
+from . import insights
+from .schedules import next_run, parse_cron
+
+PREVIEW_IMAGES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 
 
 def loopback(host):
@@ -77,6 +83,37 @@ class Workflow(Command):
     edges: list = Field(default_factory=list)
 
 
+class ScheduleInput(Command):
+    name: Optional[str] = None
+    agent: Optional[str] = None
+    message: Optional[str] = None
+    cron: Optional[str] = None
+    at: Optional[float] = None
+    enabled: Optional[bool] = None
+
+
+class ReadNotifications(Command):
+    ids: Optional[list] = None
+
+
+class ModeSelection(Command):
+    mode: str
+
+
+class ServerSelection(Command):
+    servers: list
+
+
+class NewServer(Command):
+    name: str
+    command: str
+    args: list = Field(default_factory=list)
+    env: dict = Field(default_factory=dict)
+    cwd: Optional[str] = None
+    timeout: float = 30
+    trusted: bool = False
+
+
 class Decision(Command):
     decision: str
     reason: str = ""
@@ -107,9 +144,13 @@ def create_app(config, client_factory=None):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'"
+        if "content-security-policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'none'"
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        else:
+            # Revalidate the UI shell so an upgraded daemon is never shown with stale HTML.
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.exception_handler(KeyError)
@@ -180,6 +221,163 @@ def create_app(config, client_factory=None):
     @app.post("/api/agents/{agent_id}/answer")
     async def answer(agent_id: str, command: Answer):
         return app.state.daemon.answer(agent_id, command.text, command.action, command.request_id)
+
+    @app.get("/api/artifacts")
+    async def all_artifacts():
+        daemon = app.state.daemon
+        def collect():
+            items, truncated = [], False
+            for state in daemon.store.all("agents"):
+                listing = Files(daemon.workdir(state["id"])).listing()
+                truncated |= listing["truncated"]
+                items.extend({**item, "agent": state["id"]} for item in listing["artifacts"])
+            items.sort(key=lambda e: (-e["modified"], e["agent"], e["path"]))
+            return {"artifacts": items, "truncated": truncated}
+        return await asyncio.to_thread(collect)
+
+    @app.post("/api/agents/{agent_id}/attachments", status_code=201)
+    async def attach(agent_id: str, request: Request, name: str):
+        daemon = app.state.daemon
+        state = daemon.store.get("agents", agent_id)
+        if state.get("archived"):
+            raise PermissionError("Restore this agent before attaching files")
+        limit = 10 * 1024 * 1024
+        if int(request.headers.get("content-length") or 0) > limit:
+            raise ValueError("Attachments are limited to 10 MiB each")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > limit:
+                raise ValueError("Attachments are limited to 10 MiB each")
+        return await asyncio.to_thread(Files(daemon.workdir(agent_id)).upload, name, bytes(body), limit)
+
+    @app.get("/api/agents/{agent_id}/artifacts")
+    async def artifacts(agent_id: str):
+        daemon = app.state.daemon
+        daemon.store.get("agents", agent_id)
+        return await asyncio.to_thread(Files(daemon.workdir(agent_id)).listing)
+
+    @app.get("/api/agents/{agent_id}/artifacts/content")
+    async def artifact_content(agent_id: str, path: str):
+        daemon = app.state.daemon
+        daemon.store.get("agents", agent_id)
+        data = await asyncio.to_thread(Files(daemon.workdir(agent_id)).raw, path)
+        # Agent output is untrusted: never render it as an active same-origin document.
+        suffix = Path(path).suffix.lower()
+        media = PREVIEW_IMAGES.get(suffix, "application/octet-stream")
+        name = quote(Path(path).name)
+        return Response(data, media_type=media, headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+            "Content-Security-Policy": "default-src 'none'; sandbox"})
+
+    @app.get("/api/agents/{agent_id}/details")
+    async def agent_details(agent_id: str):
+        return await asyncio.to_thread(insights.agent_details, app.state.daemon, agent_id)
+
+    @app.post("/api/agents/{agent_id}/pause")
+    async def pause(agent_id: str):
+        return await app.state.daemon.pause(agent_id)
+
+    @app.post("/api/agents/{agent_id}/resume")
+    async def resume(agent_id: str):
+        return app.state.daemon.resume(agent_id)
+
+    @app.post("/api/agents/{agent_id}/archive")
+    async def archive(agent_id: str):
+        return await app.state.daemon.archive(agent_id)
+
+    @app.post("/api/agents/{agent_id}/unarchive")
+    async def unarchive(agent_id: str):
+        return app.state.daemon.unarchive(agent_id)
+
+    @app.post("/api/agents/{agent_id}/permission-mode")
+    async def permission_mode(agent_id: str, command: ModeSelection):
+        state = app.state.daemon.store.get("agents", agent_id)
+        policy_value = insights.preset_policy(command.mode)
+        policy_value["peers"] = (state.get("permissions") or {}).get("peers")
+        return app.state.daemon.set_permissions(agent_id, policy_value)
+
+    @app.post("/api/agents/{agent_id}/mcp")
+    async def agent_mcp(agent_id: str, command: ServerSelection):
+        return app.state.daemon.set_mcp(agent_id, command.servers)
+
+    @app.get("/api/mcp")
+    async def mcp_servers():
+        return app.state.daemon.mcp.status()
+
+    @app.post("/api/mcp", status_code=201)
+    async def add_mcp(request: Request, command: NewServer):
+        # Starting a host process is reserved for the operator at this computer.
+        if not local(request):
+            raise PermissionError("MCP servers can only be added from this computer")
+        values = command.model_dump()
+        name = values.pop("name")
+        return await app.state.daemon.mcp.add_server(name, values)
+
+    @app.post("/api/mcp/{name}/delete")
+    async def remove_mcp(request: Request, name: str):
+        if not local(request):
+            raise PermissionError("MCP servers can only be removed from this computer")
+        return await app.state.daemon.mcp.remove_server(name)
+
+    @app.get("/api/schedules")
+    async def schedules():
+        return app.state.daemon.schedules.all()
+
+    @app.get("/api/schedules/preview")
+    async def schedule_preview(cron: str, count: int = 3):
+        parse_cron(cron)
+        times, after = [], time.time()
+        for _ in range(max(1, min(count, 10))):
+            after = next_run(cron, after)
+            times.append(after)
+        return {"cron": cron, "next": times}
+
+    @app.post("/api/schedules", status_code=201)
+    async def create_schedule(command: ScheduleInput):
+        return app.state.daemon.schedules.create(command.model_dump(exclude_none=True))
+
+    @app.post("/api/schedules/{schedule_id}")
+    async def update_schedule(schedule_id: str, command: ScheduleInput):
+        return app.state.daemon.schedules.update(schedule_id, command.model_dump(exclude_unset=True))
+
+    @app.post("/api/schedules/{schedule_id}/run")
+    async def run_schedule(schedule_id: str):
+        return app.state.daemon.schedules.run(schedule_id, manual=True)
+
+    @app.post("/api/schedules/{schedule_id}/delete")
+    async def delete_schedule(schedule_id: str):
+        return app.state.daemon.schedules.delete(schedule_id)
+
+    @app.get("/api/notifications")
+    async def notifications():
+        return app.state.daemon.notifications.items()
+
+    @app.post("/api/notifications/read")
+    async def read_notifications(command: ReadNotifications):
+        return app.state.daemon.notifications.mark_read(command.ids)
+
+    @app.post("/api/notifications/clear")
+    async def clear_notifications():
+        return app.state.daemon.notifications.clear()
+
+    @app.get("/api/approvals")
+    async def approvals():
+        return await asyncio.to_thread(insights.approvals, app.state.daemon)
+
+    @app.get("/api/search")
+    async def search(q: str, agent: Optional[str] = None, files: bool = True):
+        return await asyncio.to_thread(insights.search, app.state.daemon, q, agent or None, 100, files)
+
+    @app.get("/api/models/overview")
+    async def models_overview():
+        daemon = app.state.daemon
+        cfg = daemon.config.model
+        catalog = await discover_models(cfg)
+        return {"default": {"provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
+                            "context_tokens": cfg.context_tokens, "max_tokens": cfg.max_tokens},
+                "catalog": catalog,
+                "agents": [{"id": a["id"], "model": a["model"], "provider": a["model_provider"], "status": a["status"]} for a in daemon.who()]}
 
     @app.get("/api/workflows")
     async def workflows():

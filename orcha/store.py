@@ -11,6 +11,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -85,6 +86,9 @@ def apply_changes(state, patch):
     return state
 
 
+KINDS = ("agents", "workflows", "channels", "schedules", "notifications")
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root).resolve()
@@ -99,7 +103,7 @@ class Store:
         self.cache = {}
         self.poisoned = False
         try:
-            for kind in ("agents", "workflows", "channels"):
+            for kind in KINDS:
                 folder = self.root / kind
                 folder.mkdir(exist_ok=True, mode=0o700)
                 sync_dir(self.root)
@@ -111,7 +115,7 @@ class Store:
             raise
 
     def directory(self, kind, key):
-        if kind not in ("agents", "workflows", "channels"):
+        if kind not in KINDS:
             raise ValueError("Unknown store kind")
         return self.root / kind / identifier(key)
 
@@ -164,7 +168,7 @@ class Store:
         sync_dir(directory.parent)
         state = copy.deepcopy(state)
         state["revision"] = self.cache.get((kind, key), {}).get("revision", 0) + 1
-        record = {"version": 1, "seq": state["revision"], "event": event, "data": data,
+        record = {"version": 1, "seq": state["revision"], "event": event, "data": data, "time": time.time(),
                   "patch": changes(self.cache.get((kind, key), {}), state)}
         record["checksum"] = hashlib.sha256(encoded(record)).hexdigest()
         try:

@@ -94,3 +94,43 @@ def test_remote_token_and_origin_boundary(tmp_path):
         assert client.get("/api/agents", headers={"Authorization": "Bearer test-secret", "Origin": "https://evil.test"}).status_code == 401
     with TestClient(app, base_url="http://rebind.example", client=("127.0.0.1", 50000)) as client:
         assert client.get("/api/agents").status_code == 401
+
+
+def test_artifacts_api_lists_and_serves_agent_files_inertly(tmp_path):
+    app = create_app(Config(data_dir=str(tmp_path)), lambda _: Echo())
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        assert client.post("/api/agents", json={"name": "maker"}).status_code == 201
+        daemon = app.state.daemon
+        workdir = daemon.workdir("maker")
+        (workdir / "page.html").write_text("<script>alert(1)</script>")
+        (workdir / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        listed = client.get("/api/agents/maker/artifacts").json()
+        assert {a["path"] for a in listed["artifacts"]} == {"page.html", "chart.png"}
+        page = client.get("/api/agents/maker/artifacts/content", params={"path": "page.html"})
+        assert page.status_code == 200 and page.content == b"<script>alert(1)</script>"
+        assert page.headers["content-type"] == "application/octet-stream"
+        assert "attachment" in page.headers["content-disposition"]
+        assert "sandbox" in page.headers["content-security-policy"]
+        assert client.get("/api/agents/maker/artifacts/content", params={"path": "chart.png"}).headers["content-type"] == "image/png"
+        assert client.get("/api/agents/maker/artifacts/content", params={"path": "../state.json"}).status_code == 403
+        assert client.get("/api/agents/ghost/artifacts").status_code == 404
+        assert client.post("/api/agents", json={"name": "other"}).status_code == 201
+        (daemon.workdir("other") / "notes.txt").write_text("hi")
+        everything = client.get("/api/artifacts").json()["artifacts"]
+        assert {(a["agent"], a["path"]) for a in everything} == {("maker", "page.html"), ("maker", "chart.png"), ("other", "notes.txt")}
+
+
+def test_attachments_are_saved_under_uploads_without_overwriting(tmp_path):
+    app = create_app(Config(data_dir=str(tmp_path)), lambda _: Echo())
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        client.post("/api/agents", json={"name": "a"})
+        first = client.post("/api/agents/a/attachments", params={"name": "../../notes.txt"}, content=b"hello")
+        assert first.status_code == 201 and first.json()["path"] == "uploads/notes.txt"
+        second = client.post("/api/agents/a/attachments", params={"name": "notes.txt"}, content=b"again").json()
+        assert second["path"] == "uploads/notes (1).txt"
+        assert (app.state.daemon.workdir("a") / "uploads/notes.txt").read_bytes() == b"hello"
+        listed = client.get("/api/agents/a/artifacts").json()["artifacts"]
+        assert all(item["uploaded"] for item in listed)
+        too_big = client.post("/api/agents/a/attachments", params={"name": "big.bin"}, content=b"x" * (10 * 1024 * 1024 + 1))
+        assert too_big.status_code == 400
+        assert client.post("/api/agents/ghost/attachments", params={"name": "x"}, content=b"x").status_code == 404

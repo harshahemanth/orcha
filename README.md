@@ -94,6 +94,36 @@ Choose **Model ▾** on an agent to change its model, or select one in **New age
 
 Add a `Tool(name, description, parameters, handler, replay_safe)` to `daemon.tools`; the agent loop does not change. Replay-safe means safely repeatable after a crash, not merely read-only in normal use.
 
+**Attachments.** Attach files to a message with the paperclip, drag and drop, or paste (up to 10 files, 10 MiB each). They are saved in the agent's working directory under `uploads/` (never overwriting an existing file) and the message lists their paths, so the agent reads them with `read_file` or the shell. Agents use text-only model APIs, so images and PDFs are available as files, not seen as pictures. Uploads show on the Artifacts page marked *Uploaded*. API: `POST /api/agents/{id}/attachments?name=…` with the raw file bytes.
+
+**Agent panel.** Selecting an agent opens its details on the right:
+
+- **Controls:** **Pause** (stop now; new messages queue until **Resume**), **End session** (stop current work; memory is kept and the agent can be woken), and **Archive**.
+- **Activity:** idle/working/paused, created, last active, run and step counts, queued messages.
+- **Model:** the current model with **Change**, and a context-window meter (an estimate of tokens in memory against the model's window, and whether older work has been summarized).
+- **Permission mode:** *Auto*, *Ask before changes* (asks before `write_file`, `run_shell` and `spawn_agent`) or *Read only*. Custom rules show as *Custom*. **Advanced** opens the full permissions editor.
+- **Tools:** every tool with a per-tool *Allow* / *Ask first* / *Off* rule.
+- **MCP servers:** attach or detach servers for this agent, or **+ Add** a stdio MCP server. Adding starts a host process, so it is accepted only from this computer (not over a remote token) and requires confirming you trust it. Added servers are saved in the data directory and reconnect on restart. Child agents inherit their parent's attached servers.
+- **Run history:** each run with its trigger, outcome, steps, tools used and reply.
+
+Access changes need the agent to be paused or idle, so a running turn never changes permissions partway through.
+
+**Archive.** Archiving stops the agent, pauses its schedules, hides it from the agent list, and refuses new messages (including from other agents and schedules). The **Archive** page lists archived agents with **Restore** and **View history**.
+
+**Sidebar sections.** The bottom of the left sidebar opens full pages:
+
+- **Schedules** – run a task on a timetable, like cron. Pick an agent, write the task, and choose *once at a date/time*, *every N minutes*, *hourly*, *daily*, *weekdays*, *weekly on chosen days*, *monthly*, or a custom 5-field cron expression. The form previews the next run times. Each run is delivered to the agent's inbox with a deterministic message ID (never twice for the same due time). A run missed while the daemon was off is delivered once on startup. Times use the daemon host's local clock. Pause, resume, edit, delete or *Run now*.
+- **Notifications** – a durable feed of approvals needed, questions, errors, finished tasks, replies and schedule runs, with unread counts, filters and optional desktop alerts.
+- **Approvals** – every pending tool approval across agents with *Approve once* / *Deny* (or *Retry* / *Skip* for blocked and interrupted tools), plus a history of past decisions.
+- **Models** – the configured provider, default model and limits, each agent's model with a *Change model* button, and the provider's available models.
+- **Workflows** – multi-agent ledgers (also shown on the right when no agent panel is open).
+- **Archive** – archived agents, ready to restore.
+- **Search** – case-insensitive search across every agent's full journal (messages, replies and tool results from all past sessions, not only what is on screen) and the contents of their artifact files.
+
+API: `GET/POST /api/schedules`, `POST /api/schedules/{id}` (update), `/run`, `/delete`, `GET /api/schedules/preview?cron=…`; `GET /api/notifications`, `POST /api/notifications/read`, `/clear`; `GET /api/approvals`; `GET /api/search?q=…&agent=…&files=true`; `GET /api/models/overview`; `GET /api/agents/{id}/details`, `POST /api/agents/{id}/pause`, `/resume`, `/archive`, `/unarchive`, `/permission-mode`, `/mcp`; `GET/POST /api/mcp`, `POST /api/mcp/{name}/delete`.
+
+**Artifacts.** Every file an agent creates in its `work/` directory, whether through `write_file` or the shell, is collected on the **Artifacts** page. Open it from the **Artifacts** button at the bottom of the left sidebar (or `/#artifacts`). It shows every agent's files as cards, newest first, with a filter by agent, and refreshes as agents work. Click a card to open the file: text and common image formats (PNG, JPEG, GIF, WebP) preview inline, and any file can be downloaded. Artifacts are always served as inert downloads (`Content-Disposition: attachment`, sandbox CSP), so agent-written HTML or SVG never runs in the dashboard's origin. API: `GET /api/artifacts` (all agents), `GET /api/agents/{id}/artifacts` and `GET /api/agents/{id}/artifacts/content?path=…`.
+
 `read_file`, `write_file`, and `search_files` are rooted at the agent's `work/` directory. Parent traversal, outside absolute paths, and symlinks are rejected. Parent directories are traversed with directory file descriptors and `O_NOFOLLOW`. File reads are bounded at 64 KiB, writes at 1 MiB; search is bounded. `run_shell` executes only in a local Docker sandbox with networking disabled, a read-only root filesystem, non-root UID, dropped capabilities, resource limits, and only that workspace mounted. It never falls back to a host shell. **Permissions** in the agent panel controls file access, shell, MCP, child spawning, peers, and individual tool rules. See [sandboxing and permission rules](docs/security.md) for setup, approval behavior, threat boundaries and research sources.
 
 MCP uses [stdio JSON-RPC](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports): initialize, initialized notification, paginated tools/list, tools/call, response IDs, bounded waits, stderr draining, and process cleanup. External tools are named `mcp_<server>_<tool>`. Dynamic tool-list changes require a daemon restart. Unsupported server-to-client requests receive Method not found; sampling/elicitation are not implemented.
