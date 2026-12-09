@@ -162,7 +162,8 @@ def agent_details(daemon, agent_id):
         elif event == "turn":
             messages = record["data"]["messages"]
             inputs = [m for m in messages if m["role"] == "user"]
-            assistant = next((m for m in messages if m["role"] == "assistant"), {})
+            assistants = [m for m in messages if m["role"] == "assistant"]
+            assistant = assistants[-1] if assistants else {}
             if inputs or current is None:
                 current = {"started": started or at, "ended": at, "trigger": None, "input": "", "steps": 0, "tools": [], "reply": "", "outcome": "replied"}
                 if inputs:
@@ -171,9 +172,11 @@ def agent_details(daemon, agent_id):
                         current["trigger"], text = text[1:text.index("] ")], text[text.index("] ") + 2:]
                     current["input"] = first_line(" ".join([text] + [m["content"] for m in inputs[1:]]))
                 runs.append(current)
-            current["steps"] += 1
+            current["steps"] += max(1, len(assistants))
             current["ended"] = at
-            current["tools"] += [c["function"]["name"] for c in assistant.get("tool_calls") or []]
+            current["tools"] += [c["function"]["name"] for m in assistants for c in m.get("tool_calls") or []]
+            if (record["data"].get("usage") or {}).get("cost_usd"):
+                current["cost_usd"] = round(current.get("cost_usd", 0) + record["data"]["usage"]["cost_usd"], 6)
             if assistant.get("content"):
                 current["reply"] = first_line(assistant["content"], 400)
             current["outcome"] = "working" if assistant.get("tool_calls") else "replied"
@@ -195,13 +198,36 @@ def agent_details(daemon, agent_id):
               "override": policy_state["policy"]["tools"].get(t.name),
               "blocked_by": daemon.permissions.blocked_by(state, t)} for t in daemon.tools.entries.values()
              if not t.server or t.server in attached]
+    engine = None
+    if state.get("engine") in ("claude-code", "codex"):
+        from .engines import ENGINES, codex_sandbox, permission_args
+        usage = state.get("cli_usage") or {}
+        if state["engine"] == "codex":
+            sandbox = codex_sandbox(policy_state["policy"], permission_mode(policy_state["policy"]))
+            enabled = ["shell", "web search", "plan"] + (["file changes"] if sandbox == "workspace-write" else [])
+            args = ["--tools", ",".join(enabled), "--sandbox", sandbox]
+        else:
+            args = permission_args(policy_state["policy"], permission_mode(policy_state["policy"]))
+            enabled = args[1].split(",")
+        tools = [{"name": name, "description": "Claude Code tool", "server": None, "effective": "allow" if name in enabled else "deny",
+                  "override": None, "blocked_by": None if name in enabled else {"reason": "engine"}}
+                 for name in sorted(set(state.get("cli_tools") or enabled) | set(enabled))]
+        engine = {"id": state["engine"], "name": ENGINES[state["engine"]]["name"], "session": state.get("cli_session"), "cost_usd": usage.get("cost_usd", 0),
+                  "runs": usage.get("runs", 0), "output_tokens": usage.get("output_tokens", 0), "models": ENGINES[state["engine"]]["models"],
+                  "resolved_model": state.get("cli_model"), "permission_mode": args[3],
+                  "budget": __import__("orcha.engines", fromlist=["x"]).budget_status(state),
+                  "spend": {period: __import__("orcha.engines", fromlist=["x"]).spent(state, period) for period in ("day", "month", "total")}}
+        context_info = {"used_tokens": usage.get("context_tokens") or 0, "limit_tokens": usage.get("context_window") or (200000 if state["engine"] == "claude-code" else None),
+                        "max_output_tokens": 0, "turns_in_memory": len(state["turns"]), "summarized": False, "compactions": 0,
+                        "managed_by": ENGINES[state["engine"]]["name"]}
     return {
+        "engine": engine,
         "agent": daemon.public(state),
         "prompt": state["prompt"],
         "skill": skill.get("name"),
         "activity": {"created_at": state.get("created_at"), "last_active": state.get("last_active") or last_active,
                      "turns": len(runs), "steps": sum(r["steps"] for r in runs), "pending_messages": len(state["inbox"])},
-        "context": {"used_tokens": used // 4, "limit_tokens": cfg.context_tokens, "max_output_tokens": cfg.max_tokens,
+        "context": context_info if engine else {"used_tokens": used // 4, "limit_tokens": cfg.context_tokens, "max_output_tokens": cfg.max_tokens,
                     "turns_in_memory": len(state["turns"]), "summarized": bool(state["summary"]), "compactions": compactions},
         "permissions": {"mode": permission_mode(policy_state["policy"]), "modes": PRESETS, **policy_state},
         "tools": sorted(tools, key=lambda t: (t["server"] or "", t["name"])),

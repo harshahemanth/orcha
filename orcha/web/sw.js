@@ -1,5 +1,5 @@
-const CACHE = 'orcha-shell-v30';
-const SHELL = ['/', '/app.js?v=30', '/style.css?v=30', '/manifest.webmanifest', '/icon.svg', '/theme.js?v=30'];
+const CACHE = 'orcha-shell-v37';
+const SHELL = ['/', '/app.js?v=37', '/style.css?v=37', '/manifest.webmanifest', '/icon.svg', '/theme.js?v=37'];
 const PATHS = new Set(SHELL.map(path => path.split('?')[0]));
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim())));

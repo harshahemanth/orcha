@@ -62,6 +62,8 @@ class Notifications:
         if status == "Blocked" and kind == "permission":
             tool = (hand.get("tool") or {}).get("name", "a tool")
             self.add("approval", f"{agent} needs approval", f"Wants to run {tool}. Approve or deny it on the Approvals page.", agent)
+        elif status == "Blocked" and kind == "budget":
+            self.add("attention", f"{agent} hit its budget", hand.get("reason", ""), agent)
         elif status == "Blocked" and kind == "permission_denied":
             self.add("attention", f"{agent} was blocked by permissions", hand.get("reason", ""), agent)
         elif status == "Blocked":

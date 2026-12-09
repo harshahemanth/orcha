@@ -57,6 +57,14 @@ class Spawn(Command):
     model: Optional[dict] = None
     skill: Optional[str] = None
     permissions: Optional[dict] = None
+    engine: str = "builtin"
+
+
+class CliApproval(BaseModel):
+    secret: str
+    tool_name: str
+    input: dict = Field(default_factory=dict)
+    tool_use_id: Optional[str] = None
 
 
 class PermissionSelection(Command):
@@ -123,6 +131,11 @@ class PresetServer(Command):
     preset: str
     inputs: dict = Field(default_factory=dict)
     trusted: bool = False
+
+
+class BudgetInput(Command):
+    limit: Optional[float] = None
+    period: str = "month"
 
 
 class Decision(Command):
@@ -302,6 +315,22 @@ def create_app(config, client_factory=None):
         return Response(data, media_type=media, headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
             "Content-Security-Policy": "default-src 'none'; sandbox"})
+
+    @app.post("/api/agents/{agent_id}/budget")
+    async def set_budget(agent_id: str, command: BudgetInput):
+        return app.state.daemon.set_budget(agent_id, command.limit, command.period)
+
+    @app.get("/api/engines")
+    async def engines():
+        from .engines import ENGINES, engine_status
+        return [await engine_status(app.state.daemon.config, engine) for engine in ENGINES]
+
+    @app.post("/api/agents/{agent_id}/cli-approval")
+    async def cli_approval(agent_id: str, request: Request, command: CliApproval):
+        # Only the bridge process on this computer, holding the run's secret, may ask.
+        if not local(request):
+            raise PermissionError("Approval requests are accepted only from this computer")
+        return await app.state.daemon.cli_approval(agent_id, command.secret, command.tool_name, command.input, command.tool_use_id)
 
     @app.get("/api/agents/{agent_id}/details")
     async def agent_details(agent_id: str):

@@ -63,6 +63,7 @@ function renderAgents() {
     row.title = `${agent.id} · ${info.label}${agent.hand ? ' · ' + info.hint : ''}`;
     row.setAttribute('aria-label', `${agent.id}, ${info.label}`);
     row.append(dot(info.tone, info.hint), el('span', agent.id, 'agent-name'));
+    if(ENGINE_TAGS[agent.engine]) { const [label, title] = ENGINE_TAGS[agent.engine]; const tag = el('span', label, 'engine-tag ' + agent.engine); tag.title = title + ' agent'; row.append(tag); }
     row.onclick = () => choose(agent.id);
     $('agents').append(row);
   }
@@ -73,22 +74,24 @@ function renderAgents() {
 function renderDetails() {
   const agent = agents.find(a => a.id === selected);
   $('send').disabled = $('change-model').disabled = $('change-permissions').disabled = !online || !agent;
-  $('agent-settings').hidden = !agent;
+  $('agent-settings').hidden = true; $('subtitle').hidden = !!agent;
   if(!agent) return;
   if(agent.archived) $('send').disabled = true;
   $('attach').disabled = $('send').disabled;
   $('message').placeholder = agent.archived ? 'Archived · restore this agent to send work' : agent.paused ? 'Paused · messages wait until you resume' : 'Send work, context, or an answer…';
   $('message').disabled = agent.archived;
-  $('title').textContent = agent.id; $('subtitle').textContent = `${agent.status} · ${agent.kind} agent · ${agent.pending_messages} pending messages`;
+  $('title').textContent = agent.id; $('subtitle').hidden = true;
+  const where = agent.workdir || {}; $('workdir').hidden = !where.full;
+  if(where.full) { $('workdir').replaceChildren(folderIcon(), el('span', where.short)); $('workdir').title = (agent.engine === 'builtin' ? 'Working folder' : 'Runs in') + ': ' + where.full + '\nClick to copy'; $('workdir').dataset.path = where.full; }
   $('change-model').textContent = agent.model + ' ▾'; $('change-model').title = 'Change model for ' + agent.id;
-  $('activity-hint').textContent = activity(agent).hint;
+
   const kind = agent.hand?.kind;
   $('hand').hidden = !agent.hand; $('resolution').hidden = !['uncertain_tool','permission_denied'].includes(kind);
   $('resolution').setAttribute('aria-label', kind === 'permission_denied' ? 'Blocked action resolution' : 'Interrupted tool resolution');
   $('approval-actions').hidden = kind !== 'permission';
   $('approve-tool').disabled = $('deny-tool').disabled = !online;
   if(agent.hand) {
-    $('hand-title').textContent = kind === 'uncertain_tool' ? '🙋 Interrupted tool needs review' : kind === 'permission' ? '🙋 Approve this tool call?' : kind === 'permission_denied' ? '🔒 Action blocked' : '🙋 Waiting for your decision';
+    $('hand-title').textContent = kind === 'budget' ? 'Budget reached' : kind === 'uncertain_tool' ? '🙋 Interrupted tool needs review' : kind === 'permission' ? '🙋 Approve this tool call?' : kind === 'permission_denied' ? '🔒 Action blocked' : '🙋 Waiting for your decision';
     const tool = agent.hand.tool;
     $('hand-reason').textContent = agent.hand.reason + (tool ? '\n\n' + tool.name + '\n' + JSON.stringify(tool.args, null, 2) : '');
     const key = agent.id + '/' + kind + '/' + (tool?.request_id || tool?.id || '');
@@ -184,7 +187,28 @@ function openModel(id) {
   const agent = agents.find(a => a.id === id); if(!agent) return;
   editingAgent = id; $('model-title').textContent = 'Model for ' + id; $('model-dialog').showModal(); loadModels('agent', id, agent.model);
 }
-$('new-agent').onclick = () => {$('spawn-dialog').showModal(); loadModels('spawn');};
+let engines = null;
+async function loadEngines() { try { engines = await api('engines'); } catch(_) { engines = []; } return engines; }
+function setSpawnEngine(engine) {
+  $('spawn-engine').value = engine;
+  for(const b of document.querySelectorAll('.engine-option')) { const on = b.dataset.engine === engine; b.classList.toggle('selected', on); b.setAttribute('aria-checked', String(on)); }
+  const external = engine !== 'builtin', info = (engines || []).find(e => e.id === engine);
+  $('spawn-cc-note').hidden = !external; $('spawn-cc-note').textContent = SPAWN_NOTES[engine] || ''; $('spawn-skill-label').hidden = external;
+  const select = $('spawn-model'); select.replaceChildren();
+  if(external) { for(const m of info?.models || []) select.add(new Option(m.label, m.id)); select.add(new Option('Custom model…', '__custom__')); $('spawn-model-hint').textContent = `Uses your ${info?.name || 'CLI'} login. Switch models any time from the agent panel.`; }
+  else loadModels('spawn');
+}
+for(const b of document.querySelectorAll('.engine-option')) b.onclick = () => { if(!b.disabled) setSpawnEngine(b.dataset.engine); };
+$('new-agent').onclick = async () => {
+  $('spawn-form').reset(); $('spawn-dialog').showModal(); setSpawnEngine('builtin');
+  const list = await loadEngines();
+  for(const info of list) {
+    const option = document.querySelector(`.engine-option[data-engine="${info.id}"]`); if(!option) continue;
+    option.disabled = !info.installed;
+    const version = info.version ? ' (' + info.version.replace(/ \(Claude Code\)$/, '').replace(/^codex-cli /, '') + ')' : '';
+    option.querySelector('span').textContent = info.installed ? (info.id === 'codex' ? `Runs your installed Codex${version} with your login, inside Codex’s own sandbox.` : `Runs your installed Claude Code${version} with your login — Fable, Opus, Sonnet or Haiku.`) : `Not installed on this computer. Install ${info.name} to use it here.`;
+  }
+};
 $('cancel-spawn').onclick = () => $('spawn-dialog').close();
 for(const prefix of ['spawn','agent']) $(prefix + '-model').onchange = () => customModel(prefix);
 $('change-model').onclick = () => openModel(selected);
@@ -194,7 +218,7 @@ $('model-form').onsubmit = async event => {
   try {const model = pickedModel('agent'); $('save-model').disabled = true; updateAgent(await api(`agents/${id}/model`, {model})); $('model-dialog').close(); render();}
   catch(e) {error(e.message);} finally {$('save-model').disabled = !online;}
 };
-$('spawn-form').onsubmit = async event => {event.preventDefault(); const data = Object.fromEntries(new FormData(event.target)); try {const model = pickedModel('spawn'); data.model = model ? {model} : null; data.skill ||= null; const preset = $('spawn-permissions').value; if(preset !== 'default') data.permissions = preset === 'read-only' ? {files:'read-only',shell:'deny',mcp:'deny',spawn:false} : {files:'read-write',shell:'sandbox',mcp:'ask',spawn:true}; const agent = await api('agents', data); selected = agent.id; updateAgent(agent); $('spawn-dialog').close(); event.target.reset(); render();} catch(e) {error(e.message);} };
+$('spawn-form').onsubmit = async event => {event.preventDefault(); const data = Object.fromEntries(new FormData(event.target)); try {const model = pickedModel('spawn'); data.model = model ? {model} : null; data.skill ||= null; if(data.engine === 'claude-code') data.skill = null; const preset = $('spawn-permissions').value; if(preset !== 'default') data.permissions = preset === 'read-only' ? {files:'read-only',shell:'deny',mcp:'deny',spawn:false} : {files:'read-write',shell:'sandbox',mcp:'ask',spawn:true}; const agent = await api('agents', data); selected = agent.id; updateAgent(agent); $('spawn-dialog').close(); event.target.reset(); render();} catch(e) {error(e.message);} };
 /* ---------- Composer with attachments ---------- */
 let pending = [];  // {file, id}
 const MAX_ATTACH = 10 * 1024 * 1024;
@@ -507,6 +531,7 @@ async function loadCatalog(force) {
 }
 async function loadModels2() {
   $('models-subtitle').textContent = 'Loading…';
+  if(!engines) await loadEngines();
   try { modelOverview = await api('models/overview'); catalogCache = {...modelOverview.catalog, configured_model: modelOverview.default.model}; catalogAt = Date.now(); renderModels(); }
   catch(e) { $('models-subtitle').textContent = e.message; }
 }
@@ -544,7 +569,9 @@ function renderModels() {
   for(const a of live) {
     const row = el('div', undefined, 'history-row');
     const name = el('strong', a.id, 'history-what'); name.style.cursor = 'pointer'; name.onclick = () => choose(a.id);
-    row.append(name, modelSelect(a.model, a.follows_default, o.default.model, models, v => v === '__custom__' ? openModel(a.id) : setAgentModel(a.id, v)));
+    const onPick = v => v === '__custom__' ? openModel(a.id) : setAgentModel(a.id, v);
+    const ext = (engines || []).find(e => e.id === a.provider);
+    row.append(name, ...(ext ? [el('span', ext.name, 'engine-tag ' + ext.id), engineModelSelect({models: ext.models}, {model: a.model, model_follows_default: a.follows_default}, onPick)] : [modelSelect(a.model, a.follows_default, o.default.model, models, onPick)]));
     rows.append(row);
   }
   const grid = $('model-default'); grid.replaceChildren();
@@ -557,7 +584,7 @@ function renderCatalog() {
   const models = o.catalog.models.filter(m => !q || m.toLowerCase().includes(q));
   $('catalog-count').textContent = o.catalog.models.length ? `${models.length} of ${o.catalog.models.length}` : '';
   if(!models.length) { list.append(el('p', o.catalog.models.length ? 'No models match.' : 'No models available from the provider.', 'muted')); return; }
-  const users = {}; for(const a of o.agents.filter(a => !a.archived)) (users[a.model] ||= []).push(a.id);
+  const users = {}; for(const a of o.agents.filter(a => !a.archived && !['claude-code', 'codex'].includes(a.provider))) (users[a.model] ||= []).push(a.id);
   for(const name of [...models].sort((a, b) => (b === o.default.model) - (a === o.default.model) || a.localeCompare(b))) {
     const info = details[name] || {}, isDefault = name === o.default.model;
     const card = el('div', undefined, 'model-card' + (isDefault ? ' is-default' : '')); card.setAttribute('role', 'listitem');
@@ -624,7 +651,7 @@ async function loadDetails() {
   try { const d = await api(`agents/${encodeURIComponent(id)}/details`); if(request === detailsRequest && id === selected) { details = d; detailsFor = id; renderInspector(); } }
   catch(e) { if(request === detailsRequest && id === selected) { details = {error: e.message}; renderInspector(); } }
 }
-function kfmt(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
+function kfmt(n) { return n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
 const collapsed = new Set(['Tools']);  // In-memory only, per the pure-client rule.
 let panelHidden = false;
 function section(title, extra) {
@@ -641,6 +668,8 @@ function setPanel(hidden) {
   syncAside();
   $('toggle-panel').setAttribute('aria-expanded', String(!hidden)); $('toggle-panel').setAttribute('aria-label', label); $('toggle-panel').title = label;
 }
+$('toggle-panel').onclick = () => setPanel(!panelHidden);
+$('title').onclick = () => { if(selected && panelHidden) setPanel(false); };
 function stat(label, value) { const cell = el('div', undefined, 'insp-stat'); cell.append(el('span', label, 'info-label'), el('span', value, 'insp-value')); return cell; }
 async function inspectorCall(path, body, done) {
   try { const result = await api(path, body); if(result && result.id && result.revision !== undefined) updateAgent(result); render(); if(done) toast(done); }
@@ -655,7 +684,7 @@ function renderInspector() {
   // Header + controls
   const head = el('div', undefined, 'insp-title');
   const name = el('h2', agent.id); const status = el('div', undefined, 'agent-status'); status.append(dot(info.tone, info.hint), el('span', info.label));
-  head.append(name, status, el('p', `${agent.kind === 'task' ? 'One-shot task' : 'Persistent agent'}${agent.skill ? ' · skill ' + agent.skill : ''}${agent.permissions?.parent_id ? ' · child of ' + agent.permissions.parent_id : ''}`, 'muted'));
+  head.append(name, status, el('p', `${ENGINE_TAGS[agent.engine] ? ENGINE_TAGS[agent.engine][1] + ' · ' : ''}${agent.kind === 'task' ? 'One-shot task' : 'Persistent agent'}${agent.skill ? ' · skill ' + agent.skill : ''}${agent.permissions?.parent_id ? ' · child of ' + agent.permissions.parent_id : ''}`, 'muted'));
   const controls = el('div', undefined, 'insp-controls');
   if(agent.archived) { const restore = el('button', 'Restore', 'primary'); restore.onclick = () => inspectorCall(`agents/${agent.id}/unarchive`, {}, 'Restored'); controls.append(restore); }
   else {
@@ -684,15 +713,19 @@ function renderInspector() {
   const model = section('Model');
   const picker = el('div', undefined, 'model-picker');
   const cat = catalogCache || {models: [], configured_model: ''};
-  const pick = modelSelect(agent.model, agent.model_follows_default, cat.configured_model || agent.model, cat.models || [], v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v));
+  const pick = d.engine ? engineModelSelect(d.engine, agent, v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v))
+    : modelSelect(agent.model, agent.model_follows_default, cat.configured_model || agent.model, cat.models || [], v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v));
   pick.disabled = !online || agent.archived; pick.setAttribute('aria-label', 'Model for ' + agent.id);
-  picker.append(pick); model.append(picker, el('p', agent.model_provider + (agent.status === 'Running' ? ' · switching applies from the next step' : ' · switch anytime, even mid-task'), 'muted small'));
-  if(!catalogCache || Date.now() - catalogAt > 60000) loadCatalog().then(() => { if(page === 'agent') renderInspector(); });
-  const ctx = d.context, pct = Math.min(100, Math.round(ctx.used_tokens / ctx.limit_tokens * 100));
+  picker.append(pick); model.append(picker, el('p', (d.engine ? d.engine.name + (d.engine.resolved_model ? ' · running ' + d.engine.resolved_model : '') + ' · applies from the next run' : agent.model_provider + (agent.status === 'Running' ? ' · switching applies from the next step' : ' · switch anytime, even mid-task')), 'muted small'));
+  if(!d.engine && (!catalogCache || Date.now() - catalogAt > 60000)) loadCatalog().then(() => { if(page === 'agent') renderInspector(); });
+  const ctx = d.context, pct = ctx.limit_tokens ? Math.min(100, Math.round(ctx.used_tokens / ctx.limit_tokens * 100)) : 0;
   const bar = el('div', undefined, 'meter'); const fill = el('span'); fill.style.width = pct + '%'; if(pct > 75) fill.className = 'high'; bar.append(fill); bar.setAttribute('role', 'meter'); bar.setAttribute('aria-valuenow', String(pct)); bar.setAttribute('aria-label', 'Context window used');
-  model.append(el('div', 'Context window', 'info-label spaced'), bar, el('p', `≈ ${kfmt(ctx.used_tokens)} of ${kfmt(ctx.limit_tokens)} tokens (${pct}%)`, 'small'),
-    el('p', `${ctx.turns_in_memory} step${ctx.turns_in_memory === 1 ? '' : 's'} in memory · ${ctx.summarized ? 'older work summarized' : 'nothing summarized yet'}${ctx.compactions ? ' · ' + ctx.compactions + ' compaction' + (ctx.compactions === 1 ? '' : 's') : ''}`, 'muted small'));
+  model.append(el('div', 'Context window', 'info-label spaced'), ...(ctx.limit_tokens ? [bar] : []), el('p', ctx.limit_tokens ? `≈ ${kfmt(ctx.used_tokens)} of ${kfmt(ctx.limit_tokens)} tokens (${pct}%)` : `≈ ${kfmt(ctx.used_tokens)} tokens in the last request`, 'small'),
+    el('p', d.engine ? `Managed by ${d.engine.name} · ${d.engine.runs} run${d.engine.runs === 1 ? '' : 's'}` : `${ctx.turns_in_memory} step${ctx.turns_in_memory === 1 ? '' : 's'} in memory · ${ctx.summarized ? 'older work summarized' : 'nothing summarized yet'}${ctx.compactions ? ' · ' + ctx.compactions + ' compaction' + (ctx.compactions === 1 ? '' : 's') : ''}`, 'muted small'));
   box.append(model);
+
+  // Budget (Claude Code: dollars, Codex: tokens)
+  if(d.engine) box.append(budgetSection(agent, d.engine));
 
   // Permission mode
   const adv = el('button', 'Advanced', 'link'); adv.onclick = () => $('change-permissions').click();
@@ -700,7 +733,7 @@ function renderInspector() {
   const modes = el('div', undefined, 'modes'); modes.setAttribute('role', 'radiogroup');
   for(const [key, mode] of Object.entries(d.permissions.modes)) {
     const option = el('button', undefined, 'mode' + (d.permissions.mode === key ? ' selected' : '')); option.setAttribute('role', 'radio'); option.setAttribute('aria-checked', String(d.permissions.mode === key));
-    option.append(el('strong', mode.label), el('span', mode.description)); option.disabled = locked || !online || agent.archived;
+    option.append(el('strong', mode.label), el('span', d.engine ? (ENGINE_MODES[d.engine.id] || {})[key] || mode.description : mode.description)); option.disabled = locked || !online || agent.archived;
     option.onclick = () => { if(d.permissions.mode !== key) inspectorCall(`agents/${agent.id}/permission-mode`, {mode: key}, 'Permission mode: ' + mode.label); };
     modes.append(option);
   }
@@ -711,6 +744,17 @@ function renderInspector() {
   box.append(perm);
 
   // Tools
+  if(d.engine) {
+    const tools = section('Tools'), chips = el('div', undefined, 'tool-chips');
+    for(const tool of d.tools) chips.append(el('span', tool.name, 'chip' + (tool.effective === 'allow' ? ' used' : ' off-chip')));
+    tools.append(chips, el('p', `${d.engine.name}’s built-in tools, set by the permission mode above. Crossed-out tools are not available to it.`, 'muted small'));
+    box.append(tools);
+    const cc = section('Runs on your Mac');
+    if(d.engine.id === 'codex') cc.append(el('p', 'Codex runs as you with your Codex login, inside Codex’s own sandbox: in Auto it can edit files and run commands only within this agent’s folder, with no network. Headless Codex can’t pause for approval, so Ask before changes runs it read-only.', 'muted small'));
+    else cc.append(el('p', 'Claude Code runs as you, in this agent’s folder, with your Claude Code login. Its shell commands run on this computer (not in Orcha’s sandbox), so in Auto only simple file commands and read-only ones (like ls) skip approval; use Ask before changes to approve every command.', 'muted small'));
+    if(d.engine.session) cc.append(el('p', 'Session ' + d.engine.session.slice(0, 8) + ' · one continuous conversation', 'muted small'));
+    box.append(cc);
+  }
   const tools = section('Tools'), list = el('div', undefined, 'tool-list');
   let group = null;
   for(const tool of d.tools) {
@@ -742,7 +786,7 @@ function renderInspector() {
   }
   tools.append(list);
   if(locked) tools.append(lockHint(agent));
-  box.append(tools);
+  if(!d.engine) box.append(tools);
 
   // MCP servers
   const add = el('button', '+ Add', 'link'); add.onclick = () => openMcp(agent.id);
@@ -759,7 +803,7 @@ function renderInspector() {
     mcp.append(row);
   }
   if(d.mcp.length) mcp.append(el('p', 'Attached servers add tools to this agent. MCP calls ask for approval unless you allow the tool above.', 'muted small'));
-  box.append(mcp);
+  if(!d.engine) box.append(mcp);
 
   // Run history
   const runs = section('Run history');
@@ -786,6 +830,60 @@ function enableCategory(p, tool) {
   if(tool.name === 'spawn_agent') p.spawn = true;
   if(tool.server) p.mcp = 'ask';
 }
+const ENGINE_TAGS = {'claude-code': ['CC', 'Claude Code'], codex: ['CX', 'Codex']};
+const SPAWN_NOTES = {
+  'claude-code': 'Claude Code runs on this Mac as you, inside the agent’s own folder, using your Claude Code login. Edits and simple file commands in that folder are automatic; other commands and web requests come to Approvals. Change this any time in the agent panel.',
+  codex: 'Codex runs on this Mac as you with your Codex login, inside Codex’s own sandbox: it can change files and run commands only in the agent’s folder, with no network. It can’t pause for approval, so Ask before changes runs it read-only.',
+};
+const CC_MODES = {
+  auto: 'Edits files and runs simple file commands (like mkdir or touch) in its folder on its own. Other commands and web requests ask you first.',
+  ask: 'Asks you before every edit and every command.',
+  'read-only': 'Reads and searches only. No edits or commands.',
+};
+const ENGINE_MODES = {
+  'claude-code': CC_MODES,
+  codex: {auto: 'Edits files and runs commands inside its folder, in Codex’s sandbox with no network.', ask: 'Codex can’t pause for approval when run by Orcha, so this runs it read-only.', 'read-only': 'Reads and searches only. No edits or commands.'},
+};
+function engineModelSelect(engine, agent, onPick) {
+  const select = el('select', undefined, 'model-select'), current = agent.model_follows_default ? '' : agent.model;
+  for(const m of engine.models) select.add(new Option(m.label, m.id));
+  if(current && !engine.models.some(m => m.id === current)) select.add(new Option(current, current));
+  select.add(new Option('Custom model…', '__custom__'));
+  select.value = current;
+  select.onchange = () => { if(select.value === '__custom__') { select.value = current; onPick('__custom__'); } else onPick(select.value); };
+  return select;
+}
+const PERIOD_TEXT = {month: 'this month', day: 'today', total: 'in total'};
+function money(v) { return v >= 1000 ? '$' + Math.round(v).toLocaleString() : v === 0 || v >= 0.01 ? '$' + v.toFixed(2) : '$' + v.toFixed(4); }
+function budgetSection(agent, engine) {
+  const b = engine.budget, usd = b.unit === 'usd', fmt = v => usd ? money(v) : kfmt(Math.round(v)) + ' tokens';
+  const sec = section('Budget');
+  if(b.limit != null) {
+    const bar = el('div', undefined, 'meter'); const fill = el('span'); fill.style.width = (b.percent || 0) + '%'; if(b.percent >= 80) fill.className = 'high'; bar.append(fill);
+    bar.setAttribute('role', 'meter'); bar.setAttribute('aria-valuenow', String(b.percent || 0)); bar.setAttribute('aria-label', 'Budget used');
+    sec.append(el('p', `${fmt(b.spent)} of ${fmt(b.limit)} ${PERIOD_TEXT[b.period]}`, 'budget-line' + (b.exceeded ? ' over' : '')), bar,
+      el('p', b.exceeded ? 'Limit reached — the agent won’t start new runs until you raise it or the period resets.' : `${fmt(b.remaining)} left ${PERIOD_TEXT[b.period]}`, 'muted small'));
+  } else {
+    sec.append(el('p', 'No limit', 'budget-line'), el('p', `${fmt(engine.spend.day)} today · ${fmt(engine.spend.month)} this month · ${fmt(engine.spend.total)} in total`, 'muted small'));
+  }
+  const form = el('form', undefined, 'budget-form'); form.noValidate = true;
+  const amount = el('input'); amount.type = 'number'; amount.min = usd ? '0.01' : '1000'; amount.step = usd ? '0.5' : '10000'; amount.placeholder = usd ? '5.00' : '500000';
+  amount.value = b.limit != null ? String(b.limit) : ''; amount.setAttribute('aria-label', usd ? 'Maximum dollars' : 'Maximum tokens');
+  const field = el('span', undefined, 'budget-amount'); if(usd) field.append(el('span', '$', 'budget-prefix')); field.append(amount); if(!usd) field.append(el('span', 'tokens', 'budget-suffix'));
+  const period = el('select'); period.setAttribute('aria-label', 'Budget period');
+  for(const [v, t] of [['month', 'per month'], ['day', 'per day'], ['total', 'in total']]) period.add(new Option(t, v));
+  period.value = b.period || 'month';
+  const save = el('button', b.limit != null ? 'Update' : 'Set limit', 'primary'); save.type = 'submit';
+  form.append(field, period, save);
+  form.onsubmit = e => { e.preventDefault(); const v = parseFloat(amount.value); if(!(v > 0)) { error('Enter a budget above zero.'); amount.focus(); return; } inspectorCall(`agents/${agent.id}/budget`, {limit: v, period: period.value}, `Budget set: ${fmt(v)} ${period.selectedOptions[0].text}`); };
+  for(const c of [amount, period, save]) c.disabled = !online || agent.archived;
+  sec.append(form);
+  if(b.limit != null) { const rm = el('button', 'Remove limit', 'link'); rm.onclick = () => inspectorCall(`agents/${agent.id}/budget`, {limit: null, period: period.value}, 'Budget limit removed'); sec.append(rm); }
+  sec.append(el('p', usd ? 'Based on Claude Code’s reported cost. Each run is also capped to what’s left, so one run can’t overshoot.' : 'Codex reports tokens, not dollars. The limit is checked between runs; a run in progress isn’t cut off.', 'muted small'));
+  return sec;
+}
+function folderIcon() { const i = el('span', undefined, 'workdir-icon'); i.setAttribute('aria-hidden', 'true'); i.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>'; return i; }
+$('workdir').onclick = async () => { try { await navigator.clipboard.writeText($('workdir').dataset.path); toast('Folder path copied'); } catch(_) { toast($('workdir').dataset.path); } };
 function lockHint(agent) { const p = el('p', undefined, 'lock-hint'); p.append('Working now. Pause to change access. '); const b = el('button', 'Pause', 'link'); b.onclick = () => inspectorCall(`agents/${agent.id}/pause`, {}, 'Paused'); p.append(b); return p; }
 
 /* ---------- MCP dialog: quick add, paste config, manual ---------- */

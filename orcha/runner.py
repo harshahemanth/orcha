@@ -99,6 +99,52 @@ class AgentRunner:
             raise ValueError("Working input exceeds context budget; shorten input or increase context_tokens")
         return messages()
 
+    async def cli_turn(self, state, pending):
+        """One Claude Code run per batch of inbox messages. The run itself is the side-effecting intent."""
+        from .engines import run_engine
+        if (pending["receipts"].get(pending["id"]) or {}).get("skipped"):
+            def skip(s):
+                s["pending"] = None
+                if s["status"] == "Running" and not s["inbox"]:
+                    s["status"] = "Done" if s["kind"] == "task" else "Sleeping"
+            self.update("turn_skipped", skip, {"turn_id": pending["id"]})
+            return
+        from .engines import budget_status
+        budget = budget_status(state)
+        if budget["exceeded"]:
+            self.daemon.block_for_budget(self.id, budget)
+            return
+        prompt = "\n\n".join(m["content"] for m in pending["inputs"]) or "Continue."
+        secret = uuid.uuid4().hex
+        self.daemon.cli_secrets[self.id] = secret
+        self.update("tool_intent", lambda s: s["pending"].update(intent={"id": pending["id"], "name": state["engine"].replace("-", "_") + "_run", "args": {"prompt": prompt[:2000]}}))
+        try:
+            messages, usage = await run_engine(state["engine"], self, self.state(), prompt, secret)
+        except Exception:
+            # The run did not finish: nothing ambiguous is left behind for a retry, so clear the intent.
+            self.update("cli_failed", lambda s: s["pending"].update(intent=None))
+            raise
+        finally:
+            self.daemon.cli_secrets.pop(self.id, None)
+            self.daemon.cancel_cli_approvals(self.id)
+        def finish(s):
+            s["last_active"] = time.time()
+            s["turns"] = (s["turns"] + [pending["inputs"] + messages])[-30:]
+            s["pending"] = None
+            from .engines import period_key
+            day = period_key("day")
+            bucket = (s.setdefault("cli_spend", {})).setdefault(day, {"usd": 0, "tokens": 0})
+            bucket["usd"] = round(bucket["usd"] + (usage.get("cost_usd") or 0), 6)
+            bucket["tokens"] += (usage.get("context_tokens") or 0) + (usage.get("output_tokens") or 0)
+            totals = s.get("cli_usage") or {"cost_usd": 0, "output_tokens": 0, "runs": 0}
+            s["cli_usage"] = {"cost_usd": round(totals["cost_usd"] + usage["cost_usd"], 6), "output_tokens": totals["output_tokens"] + usage["output_tokens"],
+                              "runs": totals["runs"] + 1, "context_tokens": usage["context_tokens"], "context_window": usage["context_window"]}
+            if s["status"] == "Running" and not s["inbox"]:
+                s["status"] = "Done" if s["kind"] == "task" else "Sleeping"
+        self.update("turn", finish, {"turn_id": pending["id"], "messages": pending["inputs"] + messages, "usage": usage})
+        await self.emit("turn_end", {"text": messages[-1].get("content") or ""})
+        self.daemon.check_budget(self.id, before=budget, stopped=usage.get("budget_stopped"))
+
     async def turn(self):
         state = self.state()
         if not state["pending"]:
@@ -110,6 +156,8 @@ class AgentRunner:
         if pending.get("intent"):
             self.update("uncertain_tool", lambda s: s.update(status="Blocked", hand={"kind": "uncertain_tool", "reason": "Interrupted tool may have run. Choose retry or skip before resuming.", "tool": pending["intent"]}))
             return
+        if state.get("engine") in ("claude-code", "codex"):
+            return await self.cli_turn(state, pending)
         if not pending["response"]:
             cfg = self.daemon.config.model.override(state["model"])
             client = self.daemon.client_factory(cfg)

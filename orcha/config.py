@@ -54,6 +54,7 @@ class Config:
     permissions: dict = field(default_factory=dict)
     sandbox: dict = field(default_factory=dict)
     max_agents: int = 32
+    engines: dict = field(default_factory=dict)
 
     def __post_init__(self):
         from .permissions import policy

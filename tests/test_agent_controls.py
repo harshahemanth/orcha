@@ -183,3 +183,164 @@ async def test_default_model_setting_and_mid_session_switch(tmp_path):
     with pytest.raises(ValueError):
         daemon.set_default_model("  ")
     await daemon.close()
+
+
+def fake_claude_config(tmp_path, monkeypatch):
+    from pathlib import Path as _P
+    log = tmp_path / "claude-calls.jsonl"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    return Config(data_dir=str(tmp_path / "data"), engines={"claude-code": {"command": str(_P(__file__).with_name("fake_claude.py"))}}), log
+
+
+async def test_claude_code_agent_runs_resumes_and_records(tmp_path, monkeypatch):
+    import json as _json
+    config, log = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("cc", prompt="You review essays.", message="first task", engine="claude-code")
+        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
+        state = daemon.store.get("agents", "cc")
+        assert state["cli_session"] and state["cli_usage"]["cost_usd"] == 0.0125 and state["cli_usage"]["context_window"] == 1000000
+        assert (daemon.workdir("cc") / "note.md").read_text().endswith("first task")
+        turn = state["turns"][-1]
+        assert turn[-1] == {"role": "assistant", "content": "Done: [operator] first task"}
+        assert any(m.get("tool_calls") for m in turn) and any(m["role"] == "tool" for m in turn)
+        public = daemon.public(state)
+        assert public["engine"] == "claude-code" and public["model_provider"] == "claude-code"
+        # Second message resumes the same session with the newly chosen model.
+        daemon.set_model("cc", "haiku")
+        daemon.message("cc", "second task")
+        await until(lambda: len(daemon.store.get("agents", "cc")["turns"]) == 2, 10)
+        calls = [_json.loads(line) for line in log.read_text().splitlines()]
+        assert "--session-id" in calls[0] and calls[1][calls[1].index("--resume") + 1] == state["cli_session"]
+        assert calls[1][calls[1].index("--model") + 1] == "haiku"
+        assert "--restricted" in calls[0] and "mcp__orcha__approve" in calls[0]
+        assert calls[0][calls[0].index("--permission-mode") + 1] == "acceptEdits"
+        # Read-only agents get no write or shell tools.
+        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
+        daemon.set_permissions("cc", {"files": "read-only", "shell": "deny", "mcp": "deny", "spawn": False})
+        daemon.message("cc", "third")
+        await until(lambda: len(daemon.store.get("agents", "cc")["turns"]) == 3, 10)
+        tools = _json.loads(log.read_text().splitlines()[-1])
+        listed = tools[tools.index("--tools") + 1].split(",")
+        assert "Write" not in listed and "Bash" not in listed and "Read" in listed
+        # Errors surface on the agent.
+        daemon.message("cc", "please FAIL")
+        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Error", 10)
+        assert "boom" in daemon.store.get("agents", "cc")["error"]
+        details = __import__("orcha.insights", fromlist=["x"]).agent_details(daemon, "cc")
+        assert details["engine"]["cost_usd"] > 0 and details["context"]["limit_tokens"] == 1000000
+    finally:
+        await daemon.close()
+
+
+async def test_claude_code_approval_round_trip(tmp_path, monkeypatch):
+    import asyncio as _asyncio
+    config, _ = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("cc", engine="claude-code")
+        with pytest.raises(PermissionError):
+            await daemon.cli_approval("cc", "wrong", "Bash", {"command": "ls"})
+        daemon.cli_secrets["cc"] = "s3cret"
+        waiting = _asyncio.create_task(daemon.cli_approval("cc", "s3cret", "Bash", {"command": "ls -la"}))
+        await until(lambda: (daemon.store.get("agents", "cc")["hand"] or {}).get("kind") == "permission")
+        hand = daemon.store.get("agents", "cc")["hand"]
+        assert hand["tool"]["name"] == "Bash" and daemon.notifications.items()[-1]["kind"] == "approval"
+        with pytest.raises(ValueError):
+            daemon.answer("cc", "ok", "approve", "stale-id")
+        daemon.answer("cc", "Operator approved", "approve", hand["tool"]["request_id"])
+        assert (await waiting) == {"behavior": "allow", "updatedInput": {"command": "ls -la"}}
+        assert daemon.store.get("agents", "cc")["hand"] is None
+        denied = _asyncio.create_task(daemon.cli_approval("cc", "s3cret", "Write", {"file_path": "x"}))
+        await until(lambda: (daemon.store.get("agents", "cc")["hand"] or {}).get("kind") == "permission")
+        daemon.answer("cc", "no", "deny", daemon.store.get("agents", "cc")["hand"]["tool"]["request_id"])
+        assert (await denied)["behavior"] == "deny"
+        history = __import__("orcha.insights", fromlist=["x"]).approvals(daemon)["history"]
+        assert [h["decision"] for h in history[:2]] == ["deny", "approve"] and history[1]["tool"] == "Bash"
+        with pytest.raises(PolicyDenied):
+            daemon.spawn("child", parent_id="cc", engine="claude-code")
+    finally:
+        await daemon.close()
+
+
+async def test_codex_agent_runs_in_its_sandbox_and_resumes(tmp_path, monkeypatch):
+    import json as _json
+    from pathlib import Path as _P
+    log = tmp_path / "codex-calls.jsonl"
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(log))
+    config = Config(data_dir=str(tmp_path / "data"), engines={"codex": {"command": str(_P(__file__).with_name("fake_codex.py"))}})
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("cx", prompt="You fix bugs.", message="first job", engine="codex")
+        await until(lambda: daemon.store.get("agents", "cx")["status"] == "Sleeping", 10)
+        state = daemon.store.get("agents", "cx")
+        assert state["cli_session"] and state["turns"][-1][-1]["content"].startswith("Finished:")
+        assert any(m.get("tool_calls") and m["tool_calls"][0]["function"]["name"] == "shell" for m in state["turns"][-1])
+        first = _json.loads(log.read_text().splitlines()[0])
+        assert first[:1] == ["exec"] and 'sandbox_mode="workspace-write"' in first and 'approval_policy="never"' in first
+        assert "You fix bugs." in first[-1] and "--ignore-user-config" in first
+        # Resume the same thread; "Ask before changes" runs read-only because headless Codex can't pause.
+        daemon.set_permissions("cx", {"tools": {"write_file": "ask", "run_shell": "ask", "spawn_agent": "ask"}})
+        daemon.set_model("cx", "gpt-test")
+        daemon.message("cx", "second job")
+        await until(lambda: len(daemon.store.get("agents", "cx")["turns"]) == 2, 10)
+        second = _json.loads(log.read_text().splitlines()[1])
+        assert second[:2] == ["exec", "resume"] and second[-2] == state["cli_session"]
+        assert 'sandbox_mode="read-only"' in second and second[second.index("-m") + 1] == "gpt-test"
+        public = daemon.public(daemon.store.get("agents", "cx"))
+        assert public["engine"] == "codex" and public["model"] == "gpt-test"
+        daemon.message("cx", "please FAIL")
+        await until(lambda: daemon.store.get("agents", "cx")["status"] == "Error", 10)
+        assert "quota exceeded" in daemon.store.get("agents", "cx")["error"]
+        details = __import__("orcha.insights", fromlist=["x"]).agent_details(daemon, "cx")
+        assert details["engine"]["name"] == "Codex" and details["engine"]["permission_mode"] == "read-only"
+    finally:
+        await daemon.close()
+
+
+async def test_budget_caps_runs_warns_and_resumes(tmp_path, monkeypatch):
+    import json as _json
+    config, log = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("cc", engine="claude-code")
+        with pytest.raises(ValueError):
+            daemon.set_budget("cc", -1)
+        daemon.spawn("plain")
+        with pytest.raises(ValueError):
+            daemon.set_budget("plain", 5)
+        daemon.set_budget("cc", 0.02, "month")
+        daemon.message("cc", "run one")
+        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
+        first = _json.loads(log.read_text().splitlines()[-1])
+        assert first[first.index("--max-budget-usd") + 1] == "0.0200"
+        assert any(n["title"] == "cc has used 62% of its budget" for n in daemon.notifications.items()) is False
+        daemon.message("cc", "run two")
+        await until(lambda: (daemon.store.get("agents", "cc")["hand"] or {}).get("kind") == "budget", 10)
+        second = _json.loads(log.read_text().splitlines()[-1])
+        assert second[second.index("--max-budget-usd") + 1] == "0.0100"  # $0.0075 left, floored to Claude's $0.01 minimum
+        state = daemon.store.get("agents", "cc")
+        assert state["status"] == "Blocked" and "$0.03 of $0.02 this month" in state["hand"]["reason"]
+        assert daemon.notifications.items()[-1]["title"] == "cc hit its budget"
+        calls = len(log.read_text().splitlines())
+        daemon.message("cc", "run three")  # Queued, but no run happens while over budget.
+        await until(lambda: (daemon.store.get("agents", "cc")["hand"] or {}).get("kind") == "budget", 10)
+        assert len(log.read_text().splitlines()) == calls
+        daemon.set_budget("cc", 1.0, "month")  # Raising the limit resumes the queued work.
+        await until(lambda: len(log.read_text().splitlines()) == calls + 1 and daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
+        details = __import__("orcha.insights", fromlist=["x"]).agent_details(daemon, "cc")
+        assert details["engine"]["budget"]["spent"] == 0.0375 and details["engine"]["budget"]["limit"] == 1.0
+        # 80% warning fires once per period.
+        daemon.set_budget("cc", 0.06, "month")  # $0.05 after the next run = 83%
+        daemon.message("cc", "run four")
+        await until(lambda: any(n["title"] == "cc has used 83% of its budget" for n in daemon.notifications.items()), 10)
+        assert daemon.store.get("agents", "cc")["hand"] is None
+        daemon.set_budget("cc", None)
+        assert daemon.store.get("agents", "cc")["budget"] is None
+    finally:
+        await daemon.close()
