@@ -655,13 +655,9 @@ function kfmt(n) { return n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (
 const collapsed = new Set(['Tools']);  // In-memory only, per the pure-client rule.
 let panelHidden = false;
 function section(title, extra) {
-  const box = el('details', undefined, 'insp-section'); box.open = !collapsed.has(title);
-  const head = el('summary', undefined, 'insp-head'); const label = el('h3'); label.append(el('span', '▸', 'chevron'), ' ' + title); head.append(label);
-  if(extra) { extra.addEventListener('click', e => e.preventDefault()); head.append(extra); }
-  box.append(head);
-  box.addEventListener('toggle', () => { if(box.open) collapsed.delete(title); else collapsed.add(title); });
-  return box;
+  const box = el('section', undefined, 'insp-section'); const head = el('div', undefined, 'insp-head'); head.append(el('h3', title)); if(extra) head.append(extra); box.append(head); return box;
 }
+let inspTab = 'general';
 function setPanel(hidden) {
   panelHidden = hidden;
   const label = hidden ? 'Show details panel' : 'Hide details panel';
@@ -700,6 +696,7 @@ function renderInspector() {
   head.append(controls); box.append(head);
   if(!details) { box.append(el('p', 'Loading details…', 'muted')); return; }
   if(details.error) { box.append(el('p', details.error, 'muted')); return; }
+  const panes = {general: [], tools: [], advanced: [], activity: []}, put = (tab, node) => panes[tab].push(node);
   const d = details, locked = agent.status === 'Running';
 
   // Activity
@@ -707,7 +704,7 @@ function renderInspector() {
   grid.append(stat('Status', agent.archived ? 'Archived' : agent.paused ? 'Paused' : agent.status === 'Running' ? 'Working' : agent.status === 'Sleeping' ? 'Idle' : info.label),
     stat('Created', d.activity.created_at ? ago(d.activity.created_at) : '—'), stat('Last active', d.activity.last_active ? ago(d.activity.last_active) : 'never'),
     stat('Runs', String(d.activity.turns)), stat('Model steps', String(d.activity.steps)), stat('Queued', String(d.activity.pending_messages)));
-  act.append(grid); box.append(act);
+  act.append(grid); put('activity', act);
 
   // Model + context
   const model = section('Model');
@@ -716,16 +713,24 @@ function renderInspector() {
   const pick = d.engine ? engineModelSelect(d.engine, agent, v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v))
     : modelSelect(agent.model, agent.model_follows_default, cat.configured_model || agent.model, cat.models || [], v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v));
   pick.disabled = !online || agent.archived; pick.setAttribute('aria-label', 'Model for ' + agent.id);
-  picker.append(pick); model.append(picker, el('p', (d.engine ? d.engine.name + (d.engine.resolved_model ? ' · running ' + d.engine.resolved_model : '') + ' · applies from the next run' : agent.model_provider + (agent.status === 'Running' ? ' · switching applies from the next step' : ' · switch anytime, even mid-task')), 'muted small'));
+  picker.append(pick);
+  if(d.engine) {
+    const effort = el('select', undefined, 'model-select'); effort.setAttribute('aria-label', 'Reasoning effort');
+    effort.add(new Option(`Default effort`, '')); for(const e of d.engine.efforts) effort.add(new Option(e === 'xhigh' ? 'Extra high' : e[0].toUpperCase() + e.slice(1), e));
+    effort.value = d.engine.effort || ''; effort.disabled = !online || agent.archived;
+    effort.onchange = () => inspectorCall(`agents/${agent.id}/effort`, {effort: effort.value || null}, `Effort: ${effort.selectedOptions[0].text.toLowerCase()} · from the next run`);
+    const row = el('label', undefined, 'effort-row'); row.append(el('span', 'Effort', 'info-label'), effort); picker.append(row);
+  }
+  model.append(picker, el('p', (d.engine ? d.engine.name + (d.engine.resolved_model ? ' · running ' + d.engine.resolved_model : '') + ' · applies from the next run' : agent.model_provider + (agent.status === 'Running' ? ' · switching applies from the next step' : ' · switch anytime, even mid-task')), 'muted small'));
   if(!d.engine && (!catalogCache || Date.now() - catalogAt > 60000)) loadCatalog().then(() => { if(page === 'agent') renderInspector(); });
   const ctx = d.context, pct = ctx.limit_tokens ? Math.min(100, Math.round(ctx.used_tokens / ctx.limit_tokens * 100)) : 0;
   const bar = el('div', undefined, 'meter'); const fill = el('span'); fill.style.width = pct + '%'; if(pct > 75) fill.className = 'high'; bar.append(fill); bar.setAttribute('role', 'meter'); bar.setAttribute('aria-valuenow', String(pct)); bar.setAttribute('aria-label', 'Context window used');
   model.append(el('div', 'Context window', 'info-label spaced'), ...(ctx.limit_tokens ? [bar] : []), el('p', ctx.limit_tokens ? `≈ ${kfmt(ctx.used_tokens)} of ${kfmt(ctx.limit_tokens)} tokens (${pct}%)` : `≈ ${kfmt(ctx.used_tokens)} tokens in the last request`, 'small'),
     el('p', d.engine ? `Managed by ${d.engine.name} · ${d.engine.runs} run${d.engine.runs === 1 ? '' : 's'}` : `${ctx.turns_in_memory} step${ctx.turns_in_memory === 1 ? '' : 's'} in memory · ${ctx.summarized ? 'older work summarized' : 'nothing summarized yet'}${ctx.compactions ? ' · ' + ctx.compactions + ' compaction' + (ctx.compactions === 1 ? '' : 's') : ''}`, 'muted small'));
-  box.append(model);
+  put('general', model);
 
   // Budget (Claude Code: dollars, Codex: tokens)
-  if(d.engine) box.append(budgetSection(agent, d.engine));
+  if(d.engine) put('general', budgetSection(agent, d.engine));
 
   // Permission mode
   const adv = el('button', 'Advanced', 'link'); adv.onclick = () => $('change-permissions').click();
@@ -741,19 +746,18 @@ function renderInspector() {
   if(d.permissions.mode === 'custom') perm.append(el('p', 'Custom rules are set. Choose a mode to replace them, or use Advanced.', 'muted small'));
   if(d.permissions.parent_id) perm.append(el('p', 'Also limited by parent agent ' + d.permissions.parent_id + '.', 'muted small'));
   if(locked) perm.append(lockHint(agent));
-  box.append(perm);
+  put('general', perm);
 
   // Tools
   if(d.engine) {
     const tools = section('Tools'), chips = el('div', undefined, 'tool-chips');
     for(const tool of d.tools) chips.append(el('span', tool.name, 'chip' + (tool.effective === 'allow' ? ' used' : ' off-chip')));
     tools.append(chips, el('p', `${d.engine.name}’s built-in tools, set by the permission mode above. Crossed-out tools are not available to it.`, 'muted small'));
-    box.append(tools);
+    put('tools', tools);
     const cc = section('Runs on your Mac');
     if(d.engine.id === 'codex') cc.append(el('p', 'Codex runs as you with your Codex login, inside Codex’s own sandbox: in Auto it can edit files and run commands only within this agent’s folder, with no network. Headless Codex can’t pause for approval, so Ask before changes runs it read-only.', 'muted small'));
     else cc.append(el('p', 'Claude Code runs as you, in this agent’s folder, with your Claude Code login. Its shell commands run on this computer (not in Orcha’s sandbox), so in Auto only simple file commands and read-only ones (like ls) skip approval; use Ask before changes to approve every command.', 'muted small'));
-    if(d.engine.session) cc.append(el('p', 'Session ' + d.engine.session.slice(0, 8) + ' · one continuous conversation', 'muted small'));
-    box.append(cc);
+    put('advanced', cc);
   }
   const tools = section('Tools'), list = el('div', undefined, 'tool-list');
   let group = null;
@@ -786,7 +790,7 @@ function renderInspector() {
   }
   tools.append(list);
   if(locked) tools.append(lockHint(agent));
-  if(!d.engine) box.append(tools);
+  if(!d.engine) put('tools', tools);
 
   // MCP servers
   const add = el('button', '+ Add', 'link'); add.onclick = () => openMcp(agent.id);
@@ -803,7 +807,7 @@ function renderInspector() {
     mcp.append(row);
   }
   if(d.mcp.length) mcp.append(el('p', 'Attached servers add tools to this agent. MCP calls ask for approval unless you allow the tool above.', 'muted small'));
-  if(!d.engine) box.append(mcp);
+  if(!d.engine) put('tools', mcp);
 
   // Run history
   const runs = section('Run history');
@@ -820,7 +824,33 @@ function renderInspector() {
     if(run.error) item.append(el('p', run.error, 'run-error'));
     runs.append(item);
   }
-  box.append(runs);
+  put('activity', runs);
+
+  // Advanced: where it runs, its role, identity, full permissions
+  const where = section('Where it runs');
+  const path = el('button', undefined, 'workdir wide'); path.append(folderIcon(), el('span', agent.workdir?.short || '')); path.title = (agent.workdir?.full || '') + '\nClick to copy';
+  path.onclick = async () => { try { await navigator.clipboard.writeText(agent.workdir.full); toast('Folder path copied'); } catch(_) { toast(agent.workdir.full); } };
+  where.append(path, el('p', d.engine ? `${d.engine.name} runs in this folder on your Mac. Files it creates here show up in Artifacts.` : 'File tools and the isolated shell are confined to this folder. Files created here show up in Artifacts.', 'muted small'));
+  put('advanced', where);
+  const role = section('Role'); role.append(el('p', d.prompt || 'No role prompt set.', d.prompt ? 'role-text' : 'muted small')); put('advanced', role);
+  const ident = section('Details'), grid2 = el('div', undefined, 'insp-grid');
+  grid2.append(stat('Engine', d.engine ? d.engine.name : 'Orcha'), stat('Lifecycle', agent.kind === 'task' ? 'One-shot' : 'Persistent'), stat('Skill', d.skill || '—'));
+  if(agent.permissions?.parent_id) grid2.append(stat('Parent', agent.permissions.parent_id));
+  if(d.engine?.session) grid2.append(stat('Session', d.engine.session.slice(0, 8) + ' · continuous'));
+  ident.append(grid2); put('advanced', ident);
+  const fullPerm = section('Permissions'); const openPerm = el('button', 'Open full permissions editor'); openPerm.onclick = () => $('change-permissions').click(); openPerm.disabled = !online;
+  fullPerm.append(el('p', 'Files, shell, MCP, child agents, permitted peers and per-tool overrides.', 'muted small'), openPerm); put('advanced', fullPerm);
+
+  // Tabs
+  const tabs = el('div', undefined, 'insp-tabs'); tabs.setAttribute('role', 'tablist');
+  for(const [key, label] of [['general', 'General'], ['tools', 'Tools'], ['advanced', 'Advanced'], ['activity', 'Activity']]) {
+    const t = el('button', label); t.type = 'button'; t.setAttribute('role', 'tab'); t.setAttribute('aria-selected', String(inspTab === key));
+    t.onclick = () => { inspTab = key; renderInspector(); }; tabs.append(t);
+  }
+  const order = ['Where it runs', 'Runs on your Mac', 'Role', 'Details', 'Permissions'];
+  panes.advanced.sort((x, y) => order.indexOf(x.querySelector('h3').textContent) - order.indexOf(y.querySelector('h3').textContent));
+  const pane = el('div', undefined, 'insp-pane'); pane.setAttribute('role', 'tabpanel'); pane.append(...panes[inspTab]);
+  box.append(tabs, pane);
 }
 const BLOCK_TEXT = {files: 'Off · workspace is read only', shell: 'Off · shell commands are disabled', spawn: 'Off · child agents are disabled', mcp: 'Off · MCP tools are disabled'};
 const BLOCK_ON = {files: 'File writing turned on', shell: 'Shell commands turned on', spawn: 'Child agents turned on', mcp: 'MCP tools turned on (ask first)'};

@@ -95,6 +95,19 @@ class Daemon:
         self.publish(agent_id, "status", self.public(state))
         return self.public(state)
 
+    def set_effort(self, agent_id, effort):
+        """Reasoning effort for Claude Code / Codex agents; applies from the next run. None uses the CLI's default."""
+        from .engines import ENGINES
+        state = self.store.get("agents", agent_id)
+        engine = ENGINES.get(state.get("engine"))
+        if not engine:
+            raise ValueError("Effort applies to Claude Code and Codex agents")
+        if effort is not None and effort not in engine["efforts"]:
+            raise ValueError("Effort must be one of: " + ", ".join(engine["efforts"]))
+        state = self.store.update("agents", agent_id, "effort_changed", lambda s: s.update(effort=effort), {"effort": effort, "actor": "operator"})
+        self.publish(agent_id, "status", self.public(state))
+        return self.public(state)
+
     def set_budget(self, agent_id, limit=None, period="month"):
         from .engines import BUDGET_UNIT, PERIODS, budget_status
         state = self.store.get("agents", agent_id)
@@ -177,6 +190,7 @@ class Daemon:
             "model": self.agent_model(state),
             "model_follows_default": "model" not in (state["model"] or {}),
             "engine": state.get("engine") or "builtin",
+            "effort": state.get("effort"),
             "workdir": self.display_path(self.store.directory("agents", state["id"]) / "work"),
             "model_provider": state["engine"] if state.get("engine") in ("claude-code", "codex") else self.config.model.override(state["model"]).provider,
             "pending_messages": len(state["inbox"]), "turn_count": len(state["turns"]),

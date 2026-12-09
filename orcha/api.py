@@ -133,6 +133,10 @@ class PresetServer(Command):
     trusted: bool = False
 
 
+class EffortInput(Command):
+    effort: Optional[str] = None
+
+
 class BudgetInput(Command):
     limit: Optional[float] = None
     period: str = "month"
@@ -315,6 +319,10 @@ def create_app(config, client_factory=None):
         return Response(data, media_type=media, headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
             "Content-Security-Policy": "default-src 'none'; sandbox"})
+
+    @app.post("/api/agents/{agent_id}/effort")
+    async def set_effort(agent_id: str, command: EffortInput):
+        return app.state.daemon.set_effort(agent_id, command.effort or None)
 
     @app.post("/api/agents/{agent_id}/budget")
     async def set_budget(agent_id: str, command: BudgetInput):

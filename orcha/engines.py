@@ -31,8 +31,10 @@ answer for the operator. Tools that change things may wait for the operator's ap
 
 
 CODEX_MODELS = [{"id": "", "label": "Codex default"}]
-ENGINES = {"claude-code": {"name": "Claude Code", "command": "claude", "models": CLAUDE_MODELS},
-           "codex": {"name": "Codex", "command": "codex", "models": CODEX_MODELS}}
+ENGINES = {"claude-code": {"name": "Claude Code", "command": "claude", "models": CLAUDE_MODELS,
+                           "efforts": ["low", "medium", "high", "xhigh", "max"]},
+           "codex": {"name": "Codex", "command": "codex", "models": CODEX_MODELS,
+                     "efforts": ["low", "medium", "high", "xhigh"]}}
 
 
 def find_engine(config, engine):
@@ -47,7 +49,7 @@ def find_claude(config):
 
 async def engine_status(config, engine="claude-code"):
     path = find_engine(config, engine)
-    status = {"id": engine, "name": ENGINES[engine]["name"], "installed": bool(path), "path": path, "version": None, "models": ENGINES[engine]["models"]}
+    status = {"id": engine, "name": ENGINES[engine]["name"], "installed": bool(path), "path": path, "version": None, "models": ENGINES[engine]["models"], "efforts": ENGINES[engine]["efforts"]}
     if path:
         try:
             process = await asyncio.create_subprocess_exec(path, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
@@ -93,6 +95,8 @@ def build_argv(daemon, state, prompt, secret):
     model = (state.get("model") or {}).get("model")
     if model:
         argv += ["--model", model]
+    if state.get("effort"):
+        argv += ["--effort", state["effort"]]
     session = state.get("cli_session")
     argv += ["--resume", session] if session else ["--session-id", state.get("cli_next_session") or str(uuid.uuid4())]
     return argv
@@ -230,6 +234,8 @@ def codex_argv(daemon, state, prompt):
     model = (state.get("model") or {}).get("model")
     if model:
         options += ["-m", model]
+    if state.get("effort"):
+        options += ["-c", f'model_reasoning_effort="{state["effort"]}"']
     session = state.get("cli_session")
     if session:
         return [path, "exec", "resume", *options, session, prompt]

@@ -313,7 +313,8 @@ details.tool-call pre { font: 12px/1.6 var(--mono); color: var(--text-2); paddin
 .agent-status { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text-2); }
 .insp-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .insp-controls button { height: 30px; font-size: 12.5px; }
-details.insp-section { border-top: 1px solid var(--border); padding: 4px 0 12px; }
+.insp-section { border-top: 1px solid var(--border); padding: 4px 0 14px; }
+.insp-pane > .insp-section:first-child { border-top: 0; padding-top: 0; }
 details.insp-section:not([open]) { padding-bottom: 4px; }
 details.insp-section > summary { list-style: none; cursor: pointer; user-select: none; }
 details.insp-section > summary::-webkit-details-marker { display: none; }
@@ -625,3 +626,13 @@ dialog code { font: 12px var(--mono); background: var(--surface-2); padding: 1px
 .workdir:hover { color: var(--text); border-color: var(--border-strong); background: var(--hover); }
 .workdir-icon { display: inline-flex; flex: 0 0 auto; }
 .workdir-icon svg { width: 13px; height: 13px; }
+
+/* Inspector tabs */
+.insp-tabs { display: flex; gap: 2px; padding: 3px; margin: 4px 0 14px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--border); position: sticky; top: -18px; z-index: 2; }
+.insp-tabs button { flex: 1; height: 28px; padding: 0 6px; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12.5px; }
+.insp-tabs button:hover { background: var(--hover); color: var(--text); border: 0; }
+.insp-tabs button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.18); font-weight: 600; }
+.effort-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0 0; }
+.effort-row select { width: auto; min-width: 150px; }
+.workdir.wide { width: 100%; justify-content: flex-start; height: 30px; margin-bottom: 4px; }
+.role-text { font-size: 13px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -344,3 +344,38 @@ async def test_budget_caps_runs_warns_and_resumes(tmp_path, monkeypatch):
         assert daemon.store.get("agents", "cc")["budget"] is None
     finally:
         await daemon.close()
+
+
+async def test_effort_is_passed_to_each_cli(tmp_path, monkeypatch):
+    import json as _json
+    from pathlib import Path as _P
+    config, log = fake_claude_config(tmp_path, monkeypatch)
+    codex_log = tmp_path / "codex.jsonl"
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(codex_log))
+    config.engines["codex"] = {"command": str(_P(__file__).with_name("fake_codex.py"))}
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("cc", engine="claude-code")
+        daemon.spawn("cx", engine="codex")
+        daemon.spawn("plain")
+        with pytest.raises(ValueError):
+            daemon.set_effort("plain", "high")
+        with pytest.raises(ValueError):
+            daemon.set_effort("cx", "max")  # Codex has no "max"
+        daemon.set_effort("cc", "xhigh")
+        daemon.set_effort("cx", "high")
+        daemon.message("cc", "go")
+        daemon.message("cx", "go")
+        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Sleeping" and daemon.store.get("agents", "cx")["status"] == "Sleeping" and codex_log.exists(), 10)
+        claude = _json.loads(log.read_text().splitlines()[-1])
+        codex = _json.loads(codex_log.read_text().splitlines()[-1])
+        assert claude[claude.index("--effort") + 1] == "xhigh"
+        assert 'model_reasoning_effort="high"' in codex
+        assert daemon.public(daemon.store.get("agents", "cc"))["effort"] == "xhigh"
+        daemon.set_effort("cc", None)
+        daemon.message("cc", "again")
+        await until(lambda: len(log.read_text().splitlines()) == 2 and daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
+        assert "--effort" not in _json.loads(log.read_text().splitlines()[-1])
+    finally:
+        await daemon.close()
