@@ -463,7 +463,9 @@ async def test_engine_default_model_applies_and_persists(tmp_path, monkeypatch):
         assert daemon.public(daemon.store.get("agents", "follows"))["model"] == "opus"
         daemon.message("follows", "go")
         daemon.message("pinned", "go")
-        await until(lambda: len(log.read_text().splitlines()) == 2 if log.exists() else False, 10)
+        # Wait for both runs to finish, not just start: a run cut off by shutdown is (correctly) left for Retry/Skip.
+        await until(lambda: (len(log.read_text().splitlines()) == 2 if log.exists() else False)
+                    and all(daemon.store.get("agents", a)["status"] == "Sleeping" for a in ("follows", "pinned")), 10)
         models = sorted(c[c.index("--model") + 1] for c in map(_json.loads, log.read_text().splitlines()))
         assert models == ["haiku", "opus"]
         with pytest.raises(KeyError):
@@ -479,5 +481,55 @@ async def test_engine_default_model_applies_and_persists(tmp_path, monkeypatch):
         daemon.message("follows", "again")
         await until(lambda: len(log.read_text().splitlines()) == 3 and daemon.store.get("agents", "follows")["status"] == "Sleeping", 10)
         assert "--model" not in _json.loads(log.read_text().splitlines()[-1])  # Back to Claude Code's own default.
+    finally:
+        await daemon.close()
+
+
+def test_create_agent_with_access_mode_matches_panel_presets(tmp_path):
+    app = create_app(Config(data_dir=str(tmp_path)), lambda _: Echo())
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        for name, mode in (("a", "auto"), ("b", "ask"), ("c", "read-only")):
+            assert client.post("/api/agents", json={"name": name, "mode": mode}).status_code == 201
+            assert client.get(f"/api/agents/{name}/details").json()["permissions"]["mode"] == mode
+        assert client.post("/api/agents", json={"name": "d", "mode": "bogus"}).status_code == 400
+        assert client.post("/api/agents", json={"name": "e", "mode": "ask", "permissions": {"files": "read-only"}}).status_code == 400
+
+
+async def test_needs_you_lists_only_decisions_as_plain_questions(tmp_path, monkeypatch):
+    config, _ = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        from orcha import insights
+        daemon.spawn("done-task", kind="task", message="finish")       # completes: recent work, not a decision
+        daemon.spawn("Writer")
+        await until(lambda: daemon.store.get("agents", "done-task")["status"] == "Done", 10)
+        assert insights.needs(daemon) == [] and daemon.queue() == []
+        assert any(r["agent"] == "done-task" and r["finished"] for r in insights.recent_work(daemon))
+        # A pending file write becomes "Allow Writer to create review.md?" with the content to preview.
+        def block(s, tool):
+            s.update(status="Blocked", hand={"kind": "permission", "reason": "Operator approval required", "tool": tool})
+        daemon.store.update("agents", "Writer", "test", lambda s: block(s, {"name": "write_file", "args": {"path": "review.md", "content": "# Review\nLooks good."}, "request_id": "r1"}))
+        [item] = insights.needs(daemon)
+        assert item["question"] == "Allow Writer to create review.md?" and item["preview"]["content"].startswith("# Review")
+        assert [c["label"] for c in item["choices"]] == ["Allow", "Deny"] and item["request_id"] == "r1"
+        (daemon.workdir("Writer") / "review.md").write_text("old")
+        assert insights.needs(daemon)[0]["question"] == "Allow Writer to replace review.md?"
+        assert insights.needs(daemon)[0]["preview"]["replaces"] == 3
+        # Claude Code edits and commands read the same way; paths outside the folder are never inspected.
+        work = str(daemon.workdir("Writer"))
+        daemon.store.update("agents", "Writer", "test", lambda s: block(s, {"name": "Edit", "args": {"file_path": work + "/notes/a.md", "old_string": "x", "new_string": "y"}, "engine": "claude-code", "request_id": "r2"}))
+        assert insights.needs(daemon)[0]["question"] == "Allow Writer to edit notes/a.md?"
+        daemon.store.update("agents", "Writer", "test", lambda s: block(s, {"name": "Bash", "args": {"command": "npm test"}, "request_id": "r3"}))
+        assert insights.needs(daemon)[0]["question"] == "Allow Writer to run `npm test`?"
+        daemon.store.update("agents", "Writer", "test", lambda s: block(s, {"name": "Write", "args": {"file_path": "/etc/hosts", "content": "x"}, "request_id": "r4"}))
+        assert insights.needs(daemon)[0]["question"] == "Allow Writer to create /etc/hosts?"
+        # An interrupted run asks to run again; an agent question is passed through as the question.
+        daemon.store.update("agents", "Writer", "test", lambda s: s.update(hand={"kind": "uncertain_tool", "reason": "stopped", "tool": {"name": "x", "args": {"prompt": "do it"}}}))
+        item = insights.needs(daemon)[0]
+        assert item["question"].endswith("Run it again?") and [c["action"] for c in item["choices"]] == ["retry", "skip"]
+        daemon.store.update("agents", "Writer", "test", lambda s: s.update(hand={"kind": "decision", "reason": "Which essay should I start with?"}))
+        assert insights.needs(daemon)[0]["question"] == "Which essay should I start with?"
+        assert len(daemon.queue()) == 1
     finally:
         await daemon.close()

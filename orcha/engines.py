@@ -2,7 +2,7 @@
 
 The CLI runs headless in the agent's working directory under the operator's own
 login. Orcha streams its output, records each run as a turn, and answers its
-permission prompts through the Approvals page via a small stdio MCP bridge.
+permission prompts through Needs you via a small stdio MCP bridge.
 """
 import asyncio
 import json

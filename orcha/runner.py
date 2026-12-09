@@ -46,7 +46,7 @@ class AgentRunner:
         self.daemon.publish(self.id, event, data)
 
     async def run(self):
-        while True:
+        while not getattr(self.daemon, "closing", False) and self.id not in getattr(self.daemon, "stopping", ()):
             self.wake.clear()
             state = self.state()
             if state["status"] != "Running":

@@ -2,7 +2,7 @@
 
 Started by Claude Code (``--permission-prompt-tool mcp__orcha__approve``) with
 ORCHA_URL, ORCHA_AGENT and a per-run ORCHA_SECRET. Each prompt becomes an entry
-on the Approvals page; the operator's decision is returned to Claude Code.
+on Needs you; the operator's decision is returned to Claude Code.
 Standard library only, so it runs with the daemon's interpreter anywhere.
 """
 import json

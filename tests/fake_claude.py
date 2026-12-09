@@ -11,8 +11,10 @@ if args == ["--version"]:
     sys.exit(0)
 log = os.environ.get("FAKE_CLAUDE_LOG")
 if log:
-    with open(log, "a") as f:
-        f.write(json.dumps(args) + "\n")
+    # One write() on an O_APPEND fd: concurrent runs never interleave their lines.
+    fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    os.write(fd, (json.dumps(args) + "\n").encode())
+    os.close(fd)
 prompt = args[args.index("-p") + 1]
 session = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
 model = args[args.index("--model") + 1] if "--model" in args else "claude-sonnet-5-5"

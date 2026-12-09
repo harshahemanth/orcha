@@ -29,6 +29,7 @@ class Daemon:
         self.runners = {}
         self.cli_secrets, self.cli_waiters = {}, {}
         self.stopping = set()
+        self.closing = False
         self.buffers = defaultdict(OutputBuffer)
         self.subscribers = set()
         self.epoch, self.sequence = uuid.uuid4().hex, 0
@@ -241,7 +242,8 @@ class Daemon:
         return [self.public(state) for state in self.store.all("agents")]
 
     def queue(self):
-        return [agent for agent in self.who() if agent["status"] in ("Blocked", "Error", "Done", "Refused") and not agent["archived"]]
+        """Only agents waiting on an operator decision. Finished or failed work is "recent work", not attention."""
+        return [agent for agent in self.who() if agent["status"] == "Blocked" and agent["hand"] and not agent["archived"]]
 
     def publish(self, agent_id, event, data):
         self.sequence += 1
@@ -432,11 +434,8 @@ class Daemon:
         state = self.store.update("agents", agent_id, "stopped", lambda s: s.update(status="Done", wake_at=None, paused=False))
         self.publish(agent_id, "status", self.public(state))
         self.stopping.add(agent_id)
-        runner = self.runners.get(agent_id)
         try:
-            if runner:
-                runner.task.cancel()
-                await asyncio.gather(runner.task, return_exceptions=True)
+            await self.end_runner(agent_id)
         finally:
             self.stopping.discard(agent_id)
         state = self.store.get("agents", agent_id)
@@ -447,13 +446,25 @@ class Daemon:
     async def halt(self, agent_id):
         """Cancel an in-flight turn. Its durable pending state resumes later."""
         self.stopping.add(agent_id)
-        runner = self.runners.get(agent_id)
         try:
-            if runner:
-                runner.task.cancel()
-                await asyncio.gather(runner.task, return_exceptions=True)
+            await self.end_runner(agent_id)
         finally:
             self.stopping.discard(agent_id)
+
+    async def end_runner(self, agent_id):
+        """Wait until the agent's loop has really ended.
+
+        On Python < 3.12 a cancel can be swallowed when it races an inner wait_for
+        that just finished; the loop then sleeps forever and the caller hangs. So
+        keep cancelling (and waking, so the loop sees self.stopping) until it is done.
+        """
+        runner = self.runners.get(agent_id)
+        while runner and not runner.task.done():
+            runner.task.cancel()
+            runner.wake.set()
+            await asyncio.wait({runner.task}, timeout=1)
+        if runner and runner.task.done() and not runner.task.cancelled():
+            runner.task.exception()  # Mark any exception retrieved; the loop already recorded it.
 
     async def pause(self, agent_id):
         state = self.store.get("agents", agent_id)
@@ -550,10 +561,8 @@ class Daemon:
         await self.schedules.close()
         if self.workflows:
             await self.workflows.close()
-        tasks = [runner.task for runner in self.runners.values()]
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        self.closing = True
+        await asyncio.gather(*(self.end_runner(agent_id) for agent_id in list(self.runners)))
         if self.mcp:
             await self.mcp.close()
         self.sandbox.client_dir.cleanup()

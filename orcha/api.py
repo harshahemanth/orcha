@@ -58,6 +58,7 @@ class Spawn(Command):
     skill: Optional[str] = None
     permissions: Optional[dict] = None
     engine: str = "builtin"
+    mode: Optional[str] = None  # auto | ask | read-only, the same presets as the agent panel
 
 
 class CliApproval(BaseModel):
@@ -250,7 +251,13 @@ def create_app(config, client_factory=None):
 
     @app.post("/api/agents", status_code=201)
     async def spawn(command: Spawn):
-        return app.state.daemon.spawn(**command.model_dump())
+        values = command.model_dump()
+        mode = values.pop("mode")
+        if mode:
+            if values.get("permissions"):
+                raise ValueError("Give either an access mode or explicit permissions, not both")
+            values["permissions"] = insights.preset_policy(mode)
+        return app.state.daemon.spawn(**values)
 
     @app.post("/api/agents/{agent_id}/message")
     async def message(agent_id: str, command: Message):
@@ -331,7 +338,10 @@ def create_app(config, client_factory=None):
     @app.get("/api/engines")
     async def engines():
         from .engines import ENGINES, engine_status
-        return [await engine_status(app.state.daemon.config, engine) for engine in ENGINES]
+        result = [await engine_status(app.state.daemon.config, engine) for engine in ENGINES]
+        for info in result:
+            info["default_model"] = app.state.daemon.engine_defaults.get(info["id"])
+        return result
 
     @app.post("/api/agents/{agent_id}/cli-approval")
     async def cli_approval(agent_id: str, request: Request, command: CliApproval):
@@ -451,6 +461,14 @@ def create_app(config, client_factory=None):
     @app.post("/api/notifications/clear")
     async def clear_notifications():
         return app.state.daemon.notifications.clear()
+
+    @app.get("/api/needs")
+    async def needs():
+        return await asyncio.to_thread(insights.needs, app.state.daemon)
+
+    @app.get("/api/recent")
+    async def recent():
+        return await asyncio.to_thread(insights.recent_work, app.state.daemon)
 
     @app.get("/api/approvals")
     async def approvals():

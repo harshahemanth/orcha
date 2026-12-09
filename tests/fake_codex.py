@@ -10,8 +10,9 @@ if args == ["--version"]:
     print("codex-cli 9.9.9")
     sys.exit(0)
 if os.environ.get("FAKE_CODEX_LOG"):
-    with open(os.environ["FAKE_CODEX_LOG"], "a") as f:
-        f.write(json.dumps(args) + "\n")
+    fd = os.open(os.environ["FAKE_CODEX_LOG"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    os.write(fd, (json.dumps(args) + "\n").encode())
+    os.close(fd)
 prompt = args[-1]
 thread = args[-2] if args[1] == "resume" else str(uuid.uuid4())
 emit = lambda e: print(json.dumps(e), flush=True)

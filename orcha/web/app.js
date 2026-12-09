@@ -42,7 +42,7 @@ function activity(agent) {
   if(agent.status === 'Paused') return {tone:'paused', label:'Paused', hint:'Paused · messages wait until you resume.'};
   if(agent.status === 'Running') return {tone:'active', label:'Active', hint:'Working now.'};
   if(agent.status === 'Sleeping') return {tone:'sleeping', label:'Sleeping', hint:agent.wake_at ? 'Wakes ' + new Date(agent.wake_at * 1000).toLocaleString() : 'Wakes automatically on a message.'};
-  if(agent.status === 'Blocked') return {tone:'attention', label:'Needs you', hint:agent.hand?.kind === 'uncertain_tool' ? 'Review the interrupted tool and answer below.' : agent.hand?.kind === 'permission' ? 'A tool call needs your approval.' : agent.hand?.kind === 'permission_denied' ? 'An action was blocked by permissions.' : 'Waiting for your answer.'};
+  if(agent.status === 'Blocked') return {tone:'attention', label:'Needs you', hint:agent.hand?.kind === 'uncertain_tool' ? 'Review the interrupted tool and answer below.' : agent.hand?.kind === 'permission' ? 'A decision is waiting in Needs you.' : agent.hand?.kind === 'permission_denied' ? 'An action was blocked by permissions.' : 'Waiting for your answer.'};
   if(['Error','Refused'].includes(agent.status)) return {tone:'error', label:'Needs wake', hint:agent.status + ' · review the details, then wake to retry.'};
   return {tone:'inactive', label:'Inactive', hint:'Finished or stopped. Wake to resume.'};
 }
@@ -166,7 +166,7 @@ function pickedModel(prefix) {
 }
 async function loadModels(prefix, id = null, current = '') {
   const request = ++pickerRequests[prefix], select = $(prefix + '-model');
-  select.disabled = true; select.replaceChildren(new Option(current || 'Daemon default', current));
+  select.disabled = true; select.replaceChildren(new Option(current || 'Default', current));
   $(prefix + '-custom-label').hidden = true; $(prefix + '-custom').required = false; $(prefix + '-custom').value = '';
   $(prefix + '-model-hint').textContent = 'Loading available models…';
   if(prefix === 'agent') $('save-model').disabled = true;
@@ -175,7 +175,7 @@ async function loadModels(prefix, id = null, current = '') {
   catch(e) {catalog = {models:[], configured_model:current, error:'Could not load available models. You can enter a model name.'};}
   if(request !== pickerRequests[prefix]) return;
   select.replaceChildren();
-  if(prefix === 'spawn') select.add(new Option('Daemon default' + (catalog.configured_model ? ' · ' + catalog.configured_model : ''), ''));
+  if(prefix === 'spawn') select.add(new Option('Default' + (catalog.configured_model ? ' · ' + catalog.configured_model : ''), ''));
   if(current && !catalog.models.includes(current)) select.add(new Option(current + ' (current)', current));
   for(const model of catalog.models) select.add(new Option(model, model));
   select.add(new Option('Custom model…', '__custom__'));
@@ -187,27 +187,56 @@ function openModel(id) {
   const agent = agents.find(a => a.id === id); if(!agent) return;
   editingAgent = id; $('model-title').textContent = 'Model for ' + id; $('model-dialog').showModal(); loadModels('agent', id, agent.model);
 }
-let engines = null;
+let engines = null, nameTouched = false;
 async function loadEngines() { try { engines = await api('engines'); } catch(_) { engines = []; } return engines; }
+const BOUNDARY = {
+  builtin: {auto: 'Runs with your configured model. Its shell is an isolated container with no network; file tools stay in its own folder.',
+            ask: 'Runs with your configured model in its own folder. Writing files, shell commands and new agents wait for your approval.',
+            'read-only': 'Runs with your configured model. It can read and search its folder only — no writes, shell or MCP.'},
+  'claude-code': {auto: 'Runs on this Mac as you, using your Claude Code login, in its own folder. Edits and simple file commands there run on their own; other commands and web requests ask you first.',
+                  ask: 'Runs on this Mac as you, using your Claude Code login, in its own folder. Every edit and command waits for your approval.',
+                  'read-only': 'Runs on this Mac as you, using your Claude Code login. It can read and search its folder only.'},
+  codex: {auto: 'Runs inside Codex’s sandbox using your Codex login: it edits files and runs commands only in its own folder, with no network.',
+          ask: 'Codex can’t pause for approval here, so it runs read-only in its sandbox: it reads and plans but makes no changes.',
+          'read-only': 'Runs inside Codex’s sandbox using your Codex login. It can read its folder only.'},
+};
+function updateBoundary() {
+  const engine = $('spawn-engine').value, access = $('spawn-access').value;
+  $('spawn-boundary').textContent = BOUNDARY[engine][access];
+  $('spawn-boundary').dataset.engine = engine;
+}
 function setSpawnEngine(engine) {
   $('spawn-engine').value = engine;
-  for(const b of document.querySelectorAll('.engine-option')) { const on = b.dataset.engine === engine; b.classList.toggle('selected', on); b.setAttribute('aria-checked', String(on)); }
   const external = engine !== 'builtin', info = (engines || []).find(e => e.id === engine);
-  $('spawn-cc-note').hidden = !external; $('spawn-cc-note').textContent = SPAWN_NOTES[engine] || ''; $('spawn-skill-label').hidden = external;
+  $('spawn-skill-label').hidden = external;
   const select = $('spawn-model'); select.replaceChildren();
-  if(external) { for(const m of info?.models || []) select.add(new Option(m.label, m.id)); select.add(new Option('Custom model…', '__custom__')); $('spawn-model-hint').textContent = `Uses your ${info?.name || 'CLI'} login. Switch models any time from the agent panel.`; }
-  else loadModels('spawn');
+  if(external) {
+    for(const m of info?.models || []) select.add(new Option(m.id === '' && info.default_model ? `Default · ${info.default_model}` : m.label, m.id));
+    select.add(new Option('Custom model…', '__custom__'));
+    $('spawn-model-hint').textContent = `Uses your ${info?.name || 'CLI'} login. You can switch models any time from the agent’s details.`;
+  } else loadModels('spawn');
+  updateBoundary();
 }
-for(const b of document.querySelectorAll('.engine-option')) b.onclick = () => { if(!b.disabled) setSpawnEngine(b.dataset.engine); };
+function suggestName(text) {
+  const words = (text || '').toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/).filter(w => w && !['a','an','the','to','of','in','on','for','and','my','please','me','it','this','that','with','from','last','into'].includes(w));
+  let base = words.slice(0, 3).join('-').slice(0, 40).replace(/^-+|-+$/g, '') || 'agent';
+  if(!/^[a-z0-9]/.test(base)) base = 'agent-' + base;
+  let name = base, n = 2; while(agents.some(a => a.id === name)) name = `${base}-${n++}`;
+  return name;
+}
+$('spawn-task').oninput = () => { if(!nameTouched) $('spawn-name').value = $('spawn-task').value.trim() ? suggestName($('spawn-task').value) : ''; };
+$('spawn-name').oninput = () => { nameTouched = !!$('spawn-name').value; };
+$('spawn-engine').onchange = () => setSpawnEngine($('spawn-engine').value);
+$('spawn-access').onchange = updateBoundary;
 $('new-agent').onclick = async () => {
-  $('spawn-form').reset(); $('spawn-dialog').showModal(); setSpawnEngine('builtin');
+  $('spawn-form').reset(); nameTouched = false; $('spawn-form').querySelector('.customize').open = false;
+  $('spawn-dialog').showModal(); setSpawnEngine('builtin'); $('spawn-task').focus();
   const list = await loadEngines();
   for(const info of list) {
-    const option = document.querySelector(`.engine-option[data-engine="${info.id}"]`); if(!option) continue;
-    option.disabled = !info.installed;
-    const version = info.version ? ' (' + info.version.replace(/ \(Claude Code\)$/, '').replace(/^codex-cli /, '') + ')' : '';
-    option.querySelector('span').textContent = info.installed ? (info.id === 'codex' ? `Runs your installed Codex${version} with your login, inside Codex’s own sandbox.` : `Runs your installed Claude Code${version} with your login — Fable, Opus, Sonnet or Haiku.`) : `Not installed on this computer. Install ${info.name} to use it here.`;
+    const option = $('spawn-engine').querySelector(`option[value="${info.id}"]`); if(!option) continue;
+    option.disabled = !info.installed; option.textContent = info.name + (info.installed ? '' : ' (not installed)');
   }
+  if($('spawn-engine').value !== 'builtin') setSpawnEngine($('spawn-engine').value);
 };
 $('cancel-spawn').onclick = () => $('spawn-dialog').close();
 for(const prefix of ['spawn','agent']) $(prefix + '-model').onchange = () => customModel(prefix);
@@ -218,7 +247,22 @@ $('model-form').onsubmit = async event => {
   try {const model = pickedModel('agent'); $('save-model').disabled = true; updateAgent(await api(`agents/${id}/model`, {model})); $('model-dialog').close(); render();}
   catch(e) {error(e.message);} finally {$('save-model').disabled = !online;}
 };
-$('spawn-form').onsubmit = async event => {event.preventDefault(); const data = Object.fromEntries(new FormData(event.target)); try {const model = pickedModel('spawn'); data.model = model ? {model} : null; data.skill ||= null; if(data.engine === 'claude-code') data.skill = null; const preset = $('spawn-permissions').value; if(preset !== 'default') data.permissions = preset === 'read-only' ? {files:'read-only',shell:'deny',mcp:'deny',spawn:false} : {files:'read-write',shell:'sandbox',mcp:'ask',spawn:true}; const agent = await api('agents', data); selected = agent.id; updateAgent(agent); $('spawn-dialog').close(); event.target.reset(); render();} catch(e) {error(e.message);} };
+$('spawn-form').onsubmit = async event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(event.target)), button = $('create-agent');
+  if(!data.name) data.name = suggestName(data.message);
+  if(!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(data.name)) { error('Names use letters, numbers, - and _ (up to 64), starting with a letter or number.'); $('spawn-name').focus(); return; }
+  try {
+    const model = pickedModel('spawn'); data.model = model ? {model} : null;
+    data.skill = data.engine === 'builtin' ? (data.skill || null) : null;
+    data.mode = $('spawn-access').value;
+    button.disabled = true; button.textContent = 'Creating…';
+    const agent = await api('agents', data);
+    selected = agent.id; updateAgent(agent); $('spawn-dialog').close(); event.target.reset(); render(); showPage('agent');
+    toast(`Created ${agent.id}` + (data.message ? ' · working on it' : ''));
+  } catch(e) { error(e.message); }
+  finally { button.disabled = false; button.textContent = 'Create agent'; }
+};
 /* ---------- Composer with attachments ---------- */
 let pending = [];  // {file, id}
 const MAX_ATTACH = 10 * 1024 * 1024;
@@ -347,10 +391,10 @@ function fillAgentSelect(select, blank) { const current = select.value; select.r
 function badge(id, value, alert) { $(id).textContent = value ? String(value) : ''; $(id).classList.toggle('alert', !!alert && !!value); }
 function updateNav() {
   badge('schedule-count', schedules.filter(s => s.enabled).length);
-  badge('notification-count', notifications.filter(n => !n.read).length, true);
+  badge('notification-count', notifications.filter(n => !n.read).length);
   badge('workflow-count', workflows.filter(w => w.status !== 'done' && w.status !== 'killed').length);
   badge('archive-count', agents.filter(a => a.archived).length);
-  badge('approval-count', agents.filter(a => a.status === 'Blocked' && ['permission','permission_denied','uncertain_tool'].includes(a.hand?.kind)).length, true);
+  badge('approval-count', agents.filter(a => a.status === 'Blocked' && a.hand && !a.archived).length, true);
 }
 function onSectionEvent(item) {
   if(item.event === 'schedule') { const i = schedules.findIndex(s => s.id === item.data.id); if(item.data.deleted) { if(i >= 0) schedules.splice(i, 1); } else if(i < 0) schedules.push(item.data); else schedules[i] = item.data; updateNav(); if(page === 'schedules') renderSchedules(); }
@@ -491,30 +535,90 @@ function updateDesktopButton() { const b = $('desktop-alerts'); if(!('Notificati
 $('desktop-alerts').onclick = async () => { try { await Notification.requestPermission(); } catch(_) {} updateDesktopButton(); };
 function desktopAlert(n) { try { if('Notification' in window && Notification.permission === 'granted' && (document.hidden || page !== 'notifications') && ['approval','attention','error'].includes(n.kind)) new Notification('Orcha · ' + n.title, {body: n.body, tag: n.id}); } catch(_) {} }
 
-/* ---------- Approvals ---------- */
-async function loadApprovals() { try { approvals = await api('approvals'); renderApprovals(); } catch(e) { if(page === 'approvals') error(e.message); } }
-function renderApprovals() {
-  const pending = $('approval-pending'), history = $('approval-history'); pending.replaceChildren(); history.replaceChildren();
-  if(!approvals) { pending.append(el('p', 'Loading…', 'muted')); return; }
-  $('approvals-subtitle').textContent = `${approvals.pending.length} waiting · ${approvals.history.length} recent decision${approvals.history.length === 1 ? '' : 's'}`;
-  if(!approvals.pending.length) pending.append(el('p', 'Nothing is waiting for approval.', 'muted'));
-  for(const item of approvals.pending) {
-    const card = el('div', undefined, 'card approval');
-    const head = el('div', undefined, 'card-head');
-    head.append(el('strong', item.agent + ' → ' + (item.tool?.name || 'tool')), el('span', item.kind === 'permission' ? 'Needs approval' : item.kind === 'permission_denied' ? 'Blocked' : 'Interrupted', 'pill ' + (item.kind === 'permission' ? 'warn' : 'off')));
-    card.append(head, el('p', item.reason || '', 'muted'));
-    if(item.tool?.args) card.append(el('pre', JSON.stringify(item.tool.args, null, 2), 'code'));
-    const actions = el('div', undefined, 'card-actions');
-    const decide = (action, text) => async () => { for(const b of actions.querySelectorAll('button')) b.disabled = true; try { updateAgent(await api(`agents/${item.agent}/answer`, {text, action, request_id: item.tool?.request_id || null})); render(); toast(action === 'approve' ? 'Approved once' : action === 'deny' ? 'Denied' : 'Resolved'); } catch(e) { error(e.message); } loadApprovals(); };
-    if(item.kind === 'permission') { const ok = el('button', 'Approve once', 'primary'), no = el('button', 'Deny', 'danger'); ok.onclick = decide('approve', 'Operator approved this tool call once.'); no.onclick = decide('deny', 'Operator denied this tool call.'); actions.append(ok, no); }
-    else { const retry = el('button', item.kind === 'permission_denied' ? 'Retry' : 'Retry tool'), skip = el('button', 'Skip'); retry.onclick = decide('retry', 'Operator chose retry from Approvals.'); skip.onclick = decide('skip', 'Operator chose to skip this tool call from Approvals.'); actions.append(retry, skip); }
-    const open = el('button', 'Open agent'); open.onclick = () => choose(item.agent); actions.append(open);
-    card.append(actions); pending.append(card);
+/* ---------- Needs you: one card per decision; finished work lives in Recent work ---------- */
+let needsData = null, recentData = null;
+async function loadApprovals() {
+  try { [needsData, recentData, approvals] = await Promise.all([api('needs'), api('recent'), api('approvals')]); renderApprovals(); }
+  catch(e) { if(page === 'approvals') error(e.message); }
+}
+function previewNode(p) {
+  if(!p) return null;
+  const box = el('div', undefined, 'decision-preview');
+  if(p.type === 'file') {
+    box.append(el('div', p.path + (p.replaces != null ? ` · replaces the current ${size(p.replaces)} file` : ' · new file') + ` · ${size(p.bytes)}`, 'preview-label'), el('pre', p.content || '(empty file)'));
+    if(p.truncated) box.append(el('p', 'Showing the first 4,000 characters.', 'muted small'));
+  } else if(p.type === 'edit') {
+    box.append(el('div', p.path + (p.all ? ' · every occurrence' : ''), 'preview-label'));
+    const diff = el('pre', undefined, 'diff');
+    for(const line of (p.old || '').split('\n')) diff.append(el('span', '− ' + line + '\n', 'del'));
+    for(const line of (p.new || '').split('\n')) diff.append(el('span', '+ ' + line + '\n', 'add'));
+    box.append(diff);
+  } else if(p.type === 'command') {
+    box.append(el('pre', '$ ' + p.command, 'command')); if(p.note) box.append(el('p', p.note, 'muted small'));
+  } else if(p.type === 'budget') {
+    const usd = p.unit === 'usd', fmt = v => usd ? money(v) : kfmt(Math.round(v)) + ' tokens';
+    box.append(el('p', `${fmt(p.spent)} of ${fmt(p.limit)} ${PERIOD_TEXT[p.period]}`, 'budget-line over'));
+  } else if(p.type === 'text') { if(p.text) box.append(el('pre', p.text)); else return null; }
+  else box.append(el('pre', JSON.stringify(p.value, null, 2)));
+  return box;
+}
+async function decide(item, action, extra = {}) {
+  const texts = {approve: 'Operator approved this tool call once.', deny: 'Operator denied this tool call.', retry: 'Operator chose to run it again.', skip: 'Operator chose to skip it.'};
+  try {
+    if(action === 'raise') await api(`agents/${item.agent}/budget`, {limit: extra.limit, period: item.preview.period});
+    else if(action === 'keep') await api(`agents/${item.agent}/pause`, {});
+    else if(action === 'reply') await api(`agents/${item.agent}/answer`, {text: extra.text});
+    else await api(`agents/${item.agent}/answer`, {text: texts[action], action, request_id: item.request_id || null});
+    toast({approve: 'Allowed', deny: 'Denied', retry: 'Running it again', skip: 'Skipped', raise: 'Limit raised', keep: 'Kept paused', reply: 'Answer sent'}[action]);
+  } catch(e) { error(e.message); }
+  loadApprovals();
+}
+function decisionCard(item) {
+  const card = el('article', undefined, 'decision');
+  const meta = el('div', undefined, 'decision-meta');
+  const who = el('button', item.agent, 'link agent-link'); who.onclick = () => choose(item.agent);
+  meta.append(who); if(item.since) meta.append(el('span', ago(item.since), 'note-time'));
+  card.append(meta, el('h3', item.question, 'decision-question'));
+  const preview = previewNode(item.preview); if(preview) card.append(preview);
+  const actions = el('div', undefined, 'decision-actions');
+  if(item.choices[0]?.action === 'reply') {
+    const answer = el('textarea'); answer.rows = 2; answer.placeholder = 'Your answer…'; answer.setAttribute('aria-label', 'Answer for ' + item.agent);
+    const send = el('button', 'Send answer', 'primary'); send.onclick = () => { if(answer.value.trim()) { send.disabled = true; decide(item, 'reply', {text: answer.value.trim()}); } else answer.focus(); };
+    answer.onkeydown = e => { if(e.key === 'Enter' && (e.metaKey || e.ctrlKey)) send.click(); };
+    actions.append(answer, send);
+  } else if(item.kind === 'budget') {
+    const p = item.preview, input = el('input'); input.type = 'number'; input.step = p.unit === 'usd' ? '0.5' : '10000'; input.value = String(p.limit ? +(p.limit * 2).toFixed(2) : 5); input.setAttribute('aria-label', 'New limit');
+    const raise = el('button', 'Raise limit', 'primary'); raise.onclick = () => { const v = parseFloat(input.value); if(v > 0) decide(item, 'raise', {limit: v}); };
+    const keep = el('button', 'Keep paused'); keep.onclick = () => decide(item, 'keep');
+    const field = el('span', undefined, 'budget-amount'); if(p.unit === 'usd') field.append(el('span', '$', 'budget-prefix')); field.append(input); if(p.unit !== 'usd') field.append(el('span', 'tokens', 'budget-suffix'));
+    actions.append(field, raise, keep);
+  } else {
+    item.choices.forEach((c, n) => { const b = el('button', c.label, n === 0 ? 'primary' : (c.action === 'deny' ? 'danger' : '')); b.onclick = () => { for(const x of actions.querySelectorAll('button')) x.disabled = true; decide(item, c.action); }; actions.append(b); });
   }
-  if(!approvals.history.length) history.append(el('p', 'No decisions recorded yet.', 'muted'));
-  for(const h of approvals.history) {
+  card.append(actions);
+  return card;
+}
+function renderApprovals() {
+  const pending = $('approval-pending'), recent = $('recent-work'), history = $('approval-history');
+  pending.replaceChildren(); recent.replaceChildren(); history.replaceChildren();
+  if(!needsData) { pending.append(el('p', 'Loading…', 'muted')); return; }
+  $('approvals-subtitle').textContent = needsData.length ? `${needsData.length} decision${needsData.length === 1 ? '' : 's'} waiting for you` : 'Nothing needs you right now.';
+  if(!needsData.length) pending.append(el('p', 'All clear. When an agent needs a decision — like permission to write a file — it appears here with exactly what it wants to do.', 'muted all-clear'));
+  for(const item of needsData) pending.append(decisionCard(item));
+  if(!recentData?.length) recent.append(el('p', 'Finished and failed runs appear here.', 'muted'));
+  for(const r of recentData || []) {
+    const row = el('button', undefined, 'recent-row'); row.onclick = () => choose(r.agent);
+    const label = {replied: r.finished ? 'Finished' : 'Replied', error: 'Failed', refused: 'Refused', stopped: 'Stopped', paused: 'Paused', 'waiting for approval': 'Waited', 'asked you': 'Asked'}[r.outcome] || r.outcome;
+    const tone = r.outcome === 'error' || r.outcome === 'refused' ? 'bad' : r.outcome === 'replied' ? 'on' : 'off';
+    const text = el('span', undefined, 'recent-text');
+    text.append(el('strong', r.agent), el('span', (r.input ? '“' + r.input.slice(0, 80) + (r.input.length > 80 ? '…' : '') + '” → ' : '') + (r.reply || '').slice(0, 160), 'recent-reply'));
+    row.append(el('span', label, 'pill ' + tone), text, el('span', r.time ? ago(r.time) : '', 'note-time'));
+    recent.append(row);
+  }
+  if(!approvals?.history?.length) history.append(el('p', 'No decisions recorded yet.', 'muted'));
+  for(const h of approvals?.history || []) {
     const row = el('div', undefined, 'history-row');
-    const label = {approve:'Approved', deny:'Denied', retry:'Retried', skip:'Skipped', blocked:'Blocked by policy'}[h.decision] || h.decision;
+    const label = {approve: 'Allowed', deny: 'Denied', retry: 'Retried', skip: 'Skipped', blocked: 'Blocked by policy'}[h.decision] || h.decision;
     row.append(el('span', label, 'pill ' + (h.decision === 'approve' ? 'on' : h.decision === 'deny' || h.decision === 'blocked' ? 'bad' : 'off')), el('span', h.agent + (h.tool ? ' → ' + h.tool : ''), 'history-what'), el('span', h.time ? when(h.time) : 'earlier', 'note-time'));
     if(h.note) row.title = h.note;
     history.append(row);
@@ -911,8 +1015,8 @@ function enableCategory(p, tool) {
   if(tool.server) p.mcp = 'ask';
 }
 const ENGINE_TAGS = {'claude-code': ['CC', 'Claude Code'], codex: ['CX', 'Codex']};
-const SPAWN_NOTES = {
-  'claude-code': 'Claude Code runs on this Mac as you, inside the agent’s own folder, using your Claude Code login. Edits and simple file commands in that folder are automatic; other commands and web requests come to Approvals. Change this any time in the agent panel.',
+const SPAWN_NOTES_UNUSED = {
+  'claude-code': 'Claude Code runs on this Mac as you, inside the agent’s own folder, using your Claude Code login. Edits and simple file commands in that folder are automatic; other commands and web requests come to Needs you. Change this any time in the agent panel.',
   codex: 'Codex runs on this Mac as you with your Codex login, inside Codex’s own sandbox: it can change files and run commands only in the agent’s folder, with no network. It can’t pause for approval, so Ask before changes runs it read-only.',
 };
 const CC_MODES = {

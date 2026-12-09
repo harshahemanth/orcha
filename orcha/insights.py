@@ -236,3 +236,119 @@ def agent_details(daemon, agent_id):
         "mcp": [{**server, "attached": server["name"] in attached, "from_skill": server["name"] in skill.get("mcp_servers", [])} for server in daemon.mcp.status()],
         "runs": list(reversed(runs[-50:])),
     }
+
+
+PREVIEW = 4000
+
+
+def _relative(daemon, agent_id, path):
+    """Show a tool's file path relative to the agent's folder when it is inside it."""
+    from pathlib import Path as _P
+    if not isinstance(path, str) or not path:
+        return None, None
+    work = daemon.workdir(agent_id).resolve()
+    candidate = _P(path) if _P(path).is_absolute() else work / path
+    try:
+        rel = str(candidate.resolve().relative_to(work))
+    except ValueError:
+        return path, None  # Outside the workspace: show it as given, never stat it.
+    return rel, candidate
+
+
+def _file_write(daemon, agent, path, content):
+    rel, full = _relative(daemon, agent, path)
+    exists = bool(full and full.is_file() and not full.is_symlink())
+    verb = "replace" if exists else "create"
+    preview = {"type": "file", "path": rel, "content": (content or "")[:PREVIEW], "truncated": len(content or "") > PREVIEW,
+               "bytes": len((content or "").encode()), "replaces": full.stat().st_size if exists else None}
+    return f"Allow {agent} to {verb} {rel}?", preview
+
+
+def describe_request(daemon, agent, tool):
+    """Turn a pending tool request into a plain question with a preview of exactly what would happen."""
+    name, args = tool.get("name") or "a tool", tool.get("args") or {}
+    if name in ("write_file", "Write"):
+        return _file_write(daemon, agent, args.get("path") or args.get("file_path"), args.get("content"))
+    if name == "Edit":
+        rel, _ = _relative(daemon, agent, args.get("file_path"))
+        return f"Allow {agent} to edit {rel}?", {"type": "edit", "path": rel, "old": (args.get("old_string") or "")[:PREVIEW // 2],
+                                                 "new": (args.get("new_string") or "")[:PREVIEW // 2], "all": bool(args.get("replace_all"))}
+    if name == "NotebookEdit":
+        rel, _ = _relative(daemon, agent, args.get("notebook_path"))
+        return f"Allow {agent} to edit the notebook {rel}?", {"type": "text", "text": (args.get("new_source") or "")[:PREVIEW]}
+    if name in ("run_shell", "Bash"):
+        command = args.get("command") or ""
+        short = command if len(command) <= 60 else command[:57] + "…"
+        return f"Allow {agent} to run `{short}`?", {"type": "command", "command": command[:PREVIEW], "note": args.get("description")}
+    if name == "spawn_agent":
+        return f"Allow {agent} to start a new agent “{args.get('name')}”?", {"type": "text", "text": (args.get("message") or args.get("prompt") or "")[:PREVIEW]}
+    if name in ("WebFetch", "WebSearch"):
+        target = args.get("url") or args.get("query") or ""
+        return f"Allow {agent} to {'fetch' if name == 'WebFetch' else 'search the web for'} {target}?", {"type": "text", "text": args.get("prompt") or target}
+    if name.startswith("mcp_") or tool.get("server"):
+        return f"Allow {agent} to use {name}?", {"type": "json", "value": args}
+    return f"Allow {agent} to use {name}?", {"type": "json", "value": args}
+
+
+def needs(daemon):
+    """One item per decision the operator must make. Nothing else belongs here."""
+    from .engines import budget_status
+    items = []
+    for state in daemon.store.all("agents"):
+        hand = state.get("hand") or {}
+        if state["status"] != "Blocked" or not hand or state.get("archived"):
+            continue
+        agent, kind, tool = state["id"], hand.get("kind"), hand.get("tool") or {}
+        item = {"agent": agent, "kind": kind, "since": state.get("last_active"), "request_id": tool.get("request_id"), "reason": hand.get("reason")}
+        if kind == "permission":
+            item["question"], item["preview"] = describe_request(daemon, agent, tool)
+            item["choices"] = [{"action": "approve", "label": "Allow"}, {"action": "deny", "label": "Deny"}]
+        elif kind == "permission_denied":
+            question, preview = describe_request(daemon, agent, tool)
+            item["question"] = f"{agent} was blocked by its permissions: " + question[0].lower() + question[1:]
+            item["preview"] = preview
+            item["choices"] = [{"action": "retry", "label": "Retry after changing access"}, {"action": "skip", "label": "Skip it"}]
+        elif kind == "uncertain_tool":
+            item["question"] = f"{agent}'s run stopped partway and may have changed files. Run it again?"
+            prompt = (tool.get("args") or {}).get("prompt")
+            item["preview"] = {"type": "text", "text": prompt[:PREVIEW]} if prompt else {"type": "json", "value": tool.get("args") or {}}
+            item["choices"] = [{"action": "retry", "label": "Retry"}, {"action": "skip", "label": "Skip"}]
+        elif kind == "budget":
+            budget = budget_status(state)
+            item["question"] = f"{agent} reached its budget. Raise the limit?"
+            item["preview"] = {"type": "budget", **budget}
+            item["choices"] = [{"action": "raise", "label": "Raise limit"}, {"action": "keep", "label": "Keep paused"}]
+        else:
+            item["question"] = hand.get("reason") or f"{agent} is waiting for your answer."
+            item["preview"] = None
+            item["choices"] = [{"action": "reply", "label": "Reply"}]
+        items.append(item)
+    items.sort(key=lambda i: -(i["since"] or 0))
+    return items
+
+
+def recent_work(daemon, limit=25):
+    """Completed and failed runs across agents, newest first. Never counted as needing attention."""
+    items = []
+    for state in daemon.store.all("agents"):
+        if state.get("archived"):
+            continue
+        try:
+            runs = agent_details(daemon, state["id"])["runs"][:5]
+        except (KeyError, OSError, ValueError):
+            runs = []
+        latest = max([state.get("last_active") or 0] + [r.get("ended") or r.get("started") or 0 for r in runs])
+        if state["status"] == "Refused" and runs:
+            runs[0] = {**runs[0], "outcome": "refused", "reply": runs[0].get("reply") or "The model declined the request."}
+        elif state["status"] == "Error":
+            # The failed attempt has no committed turn; report it as the newest item for this agent.
+            items.append({"agent": state["id"], "outcome": "error", "time": latest + 0.001, "input": "",
+                          "reply": state.get("error") or "Unknown error", "tools": []})
+        for run in runs:
+            if run["outcome"] in ("running", "working"):
+                continue
+            items.append({"agent": state["id"], "outcome": run["outcome"], "time": run.get("ended") or run.get("started"),
+                          "input": run.get("input", ""), "reply": run.get("reply", ""), "tools": run.get("tools_used", []),
+                          "finished": state["kind"] == "task" and state["status"] == "Done"})
+    items.sort(key=lambda i: -(i["time"] or 0))
+    return items[:limit]

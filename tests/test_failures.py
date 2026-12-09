@@ -89,7 +89,7 @@ async def test_context_compacts_whole_turns_but_archive_keeps_history(tmp_path):
         await daemon.close()
 
 
-async def test_error_and_refusal_are_distinct_queue_signals(tmp_path):
+async def test_errors_and_refusals_are_recent_work_not_decisions(tmp_path):
     class Failure:
         async def complete(self, *args):
             raise RuntimeError("test failure")
@@ -98,14 +98,18 @@ async def test_error_and_refusal_are_distinct_queue_signals(tmp_path):
     try:
         daemon.spawn("a", message="work")
         await until(lambda: daemon.store.get("agents", "a")["status"] == "Error")
-        assert daemon.queue()[0]["hand"] is None
-        assert "test failure" in daemon.queue()[0]["error"]
+        # A failure is not a decision: it is reported as recent work, and "Needs you" stays empty.
+        from orcha import insights
+        assert daemon.queue() == [] and insights.needs(daemon) == []
+        recent = insights.recent_work(daemon)
+        assert recent[0]["outcome"] == "error" and "test failure" in recent[0]["reply"]
         class Refusal:
             async def complete(self, *args):
                 return {"message": {"role": "assistant", "content": "Declined"}, "refused": True}
         daemon.client_factory = lambda _: Refusal()
         daemon.wake_agent("a")
         await until(lambda: daemon.store.get("agents", "a")["status"] == "Refused")
+        assert daemon.queue() == [] and insights.recent_work(daemon)[0]["outcome"] == "refused"
     finally:
         await daemon.close()
 
