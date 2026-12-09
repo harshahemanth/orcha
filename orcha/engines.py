@@ -92,7 +92,7 @@ def build_argv(daemon, state, prompt, secret):
     budget = budget_status(state)
     if budget["unit"] == "usd" and budget["remaining"] is not None:
         argv += ["--max-budget-usd", f"{max(budget['remaining'], 0.01):.4f}"]
-    model = (state.get("model") or {}).get("model")
+    model = (state.get("model") or {}).get("model") or daemon.engine_defaults.get(state.get("engine"))
     if model:
         argv += ["--model", model]
     if state.get("effort"):
@@ -234,7 +234,7 @@ def codex_argv(daemon, state, prompt):
     policy = daemon.permissions.public(state)["policy"]
     options = ["--json", "--skip-git-repo-check", "--ignore-user-config",
                "-c", f'sandbox_mode="{codex_sandbox(policy, permission_mode(policy))}"', "-c", 'approval_policy="never"']
-    model = (state.get("model") or {}).get("model")
+    model = (state.get("model") or {}).get("model") or daemon.engine_defaults.get(state.get("engine"))
     if model:
         options += ["-m", model]
     if state.get("effort"):

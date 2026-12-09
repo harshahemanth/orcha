@@ -466,11 +466,22 @@ def create_app(config, client_factory=None):
         cfg = daemon.config.model
         catalog = await discover_models(cfg)
         catalog["details"] = await ollama_details(cfg) if cfg.provider == "ollama" else {}
-        return {"default": {"provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
+        from .engines import ENGINES, engine_status
+        engines = []
+        for engine in ENGINES:
+            info = await engine_status(daemon.config, engine)
+            info["default_model"] = daemon.engine_defaults.get(engine)
+            info["resolved"] = sorted({s.get("cli_model") for s in daemon.store.all("agents") if s.get("engine") == engine and s.get("cli_model")})
+            engines.append(info)
+        return {"engines": engines, "default": {"provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
                             "context_tokens": cfg.context_tokens, "max_tokens": cfg.max_tokens},
                 "catalog": catalog,
                 "agents": [{"id": a["id"], "model": a["model"], "provider": a["model_provider"], "status": a["status"],
                             "follows_default": a["model_follows_default"], "archived": a["archived"]} for a in daemon.who()]}
+
+    @app.post("/api/engines/{engine}/default")
+    async def set_engine_default(engine: str, command: ModelSelection):
+        return app.state.daemon.set_engine_default(engine, command.model or None)
 
     @app.post("/api/models/default")
     async def set_default_model(command: ModelSelection):

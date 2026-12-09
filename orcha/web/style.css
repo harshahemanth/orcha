@@ -636,3 +636,39 @@ dialog code { font: 12px var(--mono); background: var(--surface-2); padding: 1px
 .effort-row select { width: auto; min-width: 150px; }
 .workdir.wide { width: 100%; justify-content: flex-start; height: 30px; margin-bottom: 4px; }
 .role-text { font-size: 13px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Engine sections on the Models page */
+.engine-heading { display: flex; align-items: center; gap: 10px; margin-top: 30px; }
+.engine-version { font: 500 11px var(--mono); letter-spacing: 0; text-transform: none; color: var(--faint); background: var(--surface-2); border-radius: 5px; padding: 2px 6px; }
+.engine-version.missing { color: var(--amber); background: var(--amber-soft); }
+.engine-add { display: flex; gap: 8px; margin-top: 10px; max-width: 520px; }
+.engine-add input { height: 34px; }
+#engine-catalogs { margin-top: 18px; }
+
+/* Details toggle: a labelled control, pressed while the panel is open */
+.details-toggle { height: 30px; padding: 0 11px; gap: 7px; background: transparent; border-color: var(--border); color: var(--text-2); font-size: 12.5px; }
+.details-toggle:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+.details-toggle[aria-pressed="true"] { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+main.panel-hidden #title { cursor: default; }
+
+/* Quiet sidebar: softer text, no neutral counts, badges only when something needs you */
+.agents-aside { background: var(--bg); padding: 16px 10px 12px; }
+.agents-aside .section-title h2 { font-size: 11px; color: var(--faint); }
+.agents-aside .section-title h2 span { display: none; }
+#new-agent { height: 26px; padding: 0 9px; background: transparent; border-color: transparent; color: var(--muted); }
+#new-agent:hover { background: var(--hover); color: var(--text); }
+.agent-row { height: 32px; font-size: 13.5px; font-weight: 450; color: var(--muted); }
+.agent-row:hover { color: var(--text-2); }
+.agent-row.active { background: var(--hover); color: var(--text); font-weight: 550; }
+.agent-row .status-dot { width: 7px; height: 7px; flex-basis: 7px; opacity: .85; }
+.side-nav { border-top-color: transparent; gap: 0; }
+.side-nav a { height: 31px; font-size: 13px; font-weight: 450; color: var(--muted); }
+.side-nav a:hover { background: var(--hover); color: var(--text-2); }
+.side-nav a[aria-current="page"] { background: var(--hover); color: var(--text); font-weight: 550; }
+.nav-icon { color: var(--faint); }
+.nav-count:not(.alert) { display: none; }
+.engine-tag { opacity: .75; }
+.details-toggle { width: 32px; padding: 0; justify-content: center; border-color: transparent; }
+.details-toggle[aria-pressed="true"] { color: var(--accent); }
+.insp-title .panel-close { display: none; }
+.insp-title h2 { padding-right: 0; }

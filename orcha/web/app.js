@@ -1,4 +1,4 @@
-/* Pure client: all operational state comes from the daemon. Browser storage holds only the theme choice (see theme.js). */
+/* Pure client: all operational state comes from the daemon. Browser storage holds only display choices: theme and the details panel. */
 const $ = id => document.getElementById(id);
 let token = '', socket, reconnect, selected = null, agents = [], buffers = {}, liveText = {}, workflows = [], online = false, rendering = false;
 let editingAgent = null;
@@ -52,7 +52,7 @@ async function agentAction(id, action) {
   if(action === 'answer') {choose(id); $('message').focus(); return;}
   try {updateAgent(await api(`agents/${id}/${action}`, {})); render();} catch(e) {error(e.message);}
 }
-function choose(id) {selected = id; if(panelHidden) setPanel(false); showPage('agent'); render();}
+function choose(id) {selected = id; showPage('agent'); render();}
 function renderAgents() {
   const live = agents.filter(a => !a.archived);
   $('count').textContent = live.length; $('agents').replaceChildren(); $('queue').replaceChildren();
@@ -562,7 +562,9 @@ function renderModels() {
   const warn = $('model-warning'); warn.replaceChildren();
   if(o.catalog.error) warn.append(el('p', o.catalog.error, 'banner warn'));
   else if(!models.includes(o.default.model)) warn.append(el('p', `The default model “${o.default.model}” isn’t available from ${o.default.provider}. Pick one below.`, 'banner warn'));
+  $('provider-heading').textContent = (o.default.provider === 'ollama' ? 'Ollama · local models' : o.default.provider + ' models');
   renderCatalog();
+  renderEngineCatalogs();
   const rows = $('model-agents'); rows.replaceChildren();
   const live = o.agents.filter(a => !a.archived);
   if(!live.length) rows.append(el('p', 'No agents yet.', 'muted'));
@@ -601,7 +603,52 @@ function renderCatalog() {
     list.append(card);
   }
 }
-$('catalog-filter').oninput = renderCatalog;
+function renderEngineCatalogs() {
+  const box = $('engine-catalogs'); box.replaceChildren();
+  const o = modelOverview, q = $('catalog-filter').value.trim().toLowerCase();
+  for(const eng of o.engines || []) {
+    const head = el('h2', undefined, 'page-section engine-heading');
+    head.append(el('span', eng.name), el('span', eng.installed ? (eng.version || '').replace(/ \(Claude Code\)$/, '').replace(/^codex-cli /, 'v') : 'not installed', 'engine-version' + (eng.installed ? '' : ' missing')));
+    box.append(head);
+    if(!eng.installed) { box.append(el('p', `Install ${eng.name} on this computer to use these models. Orcha finds it automatically.`, 'muted')); continue; }
+    const users = {}; for(const a of o.agents.filter(a => !a.archived && a.provider === eng.id)) (users[a.follows_default ? '' : a.model] ||= []).push(a.id);
+    const known = eng.models.map(m => m.id), custom = Object.keys(users).filter(m => m && !known.includes(m));
+    if(eng.default_model && !known.includes(eng.default_model) && !custom.includes(eng.default_model)) custom.push(eng.default_model);
+    const cards = [...eng.models, ...custom.map(id => ({id, label: id}))].filter(m => !q || (m.label + ' ' + m.id).toLowerCase().includes(q));
+    const grid = el('div', undefined, 'model-grid'); grid.setAttribute('role', 'list');
+    const current = eng.default_model || '';
+    for(const m of cards) {
+      const isDefault = m.id === current, card = el('div', undefined, 'model-card' + (isDefault ? ' is-default' : '')); card.setAttribute('role', 'listitem');
+      const check = el('span', isDefault ? '✓' : '', 'model-check'); check.setAttribute('aria-hidden', 'true');
+      const head2 = el('div', undefined, 'model-head'); head2.append(check, el('strong', m.label, 'model-title'));
+      const chips = el('div', undefined, 'model-chips');
+      if(m.id) chips.append(el('span', m.id, 'chip'));
+      else chips.append(el('span', eng.id === 'codex' ? 'from your Codex account' : 'chosen by Claude Code', 'chip'));
+      const resolved = eng.resolved.filter(r => m.id && r.includes(m.id)); for(const r of resolved) chips.append(el('span', r, 'chip used'));
+      chips.append(el('span', 'effort ' + eng.efforts[0] + '–' + eng.efforts[eng.efforts.length - 1], 'chip'));
+      const used = users[m.id] || [];
+      const foot = el('div', undefined, 'model-foot');
+      foot.append(el('span', used.length ? 'Used by ' + used.join(', ') + (m.id === '' ? ' (default)' : '') : 'Not used by any agent', 'muted small'));
+      if(isDefault) foot.append(el('span', 'Default', 'pill on'));
+      else { const b = el('button', 'Set as default'); b.onclick = () => setEngineDefault(eng, m.id); foot.append(b); }
+      card.append(head2, chips, foot); grid.append(card);
+    }
+    box.append(grid);
+    if(eng.id === 'codex') {
+      const form = el('form', undefined, 'engine-add'); const input = el('input'); input.placeholder = 'Add a Codex model name for new agents'; input.setAttribute('aria-label', 'Codex model name');
+      const add = el('button', 'Set as default'); add.type = 'submit'; form.append(input, add);
+      form.onsubmit = e => { e.preventDefault(); if(input.value.trim()) setEngineDefault(eng, input.value.trim()); };
+      box.append(form, el('p', 'Codex doesn’t publish a model list, so type the name you use in Codex. Agents can also pick a model in their panel.', 'muted small'));
+    }
+  }
+}
+async function setEngineDefault(eng, model) {
+  const followers = modelOverview.agents.filter(a => a.provider === eng.id && a.follows_default && !a.archived).map(a => a.id);
+  const label = model || `${eng.name}’s own default`;
+  if(followers.length && !confirm(`Use ${label} for ${eng.name} agents that follow the default?\n\n${followers.join(', ')} will switch from the next run. Agents with their own model stay as they are.`)) return;
+  try { await api(`engines/${eng.id}/default`, {model: model || null}); toast(`${eng.name} default: ${label}`); await loadModels2(); scheduleDetails(0); } catch(e) { error(e.message); }
+}
+$('catalog-filter').oninput = () => { renderCatalog(); renderEngineCatalogs(); };
 $('refresh-models').onclick = loadModels2;
 $('model-form').addEventListener('submit', () => setTimeout(() => { if(page === 'models') loadModels2(); scheduleDetails(0); }, 400));
 
@@ -642,7 +689,9 @@ function syncAside() {
   // The right column is only the agent details panel; other pages use the full width.
   $('inspector').hidden = !show; $('overview').hidden = true;
   document.querySelector('main').classList.toggle('panel-hidden', !show || panelHidden);
-  $('toggle-panel').hidden = !show || !panelHidden;
+  $('toggle-panel').hidden = !show;
+  $('toggle-panel').setAttribute('aria-expanded', String(!panelHidden)); $('toggle-panel').setAttribute('aria-pressed', String(!panelHidden));
+  $('toggle-panel').title = panelHidden ? 'Show details' : 'Hide details';
   if(show && detailsFor !== selected) { details = null; detailsFor = selected; renderInspector(); scheduleDetails(0); }
 }
 async function loadDetails() {
@@ -653,19 +702,20 @@ async function loadDetails() {
 }
 function kfmt(n) { return n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n); }
 const collapsed = new Set(['Tools']);  // In-memory only, per the pure-client rule.
-let panelHidden = false;
+// The details panel is the user's choice: closed by default, remembered across agents and reloads.
+let panelHidden = (() => { try { return localStorage.getItem('orcha-details') !== 'open'; } catch(_) { return true; } })();
 function section(title, extra) {
   const box = el('section', undefined, 'insp-section'); const head = el('div', undefined, 'insp-head'); head.append(el('h3', title)); if(extra) head.append(extra); box.append(head); return box;
 }
 let inspTab = 'general';
 function setPanel(hidden) {
   panelHidden = hidden;
-  const label = hidden ? 'Show details panel' : 'Hide details panel';
+  try { localStorage.setItem('orcha-details', hidden ? 'closed' : 'open'); } catch(_) {}
   syncAside();
-  $('toggle-panel').setAttribute('aria-expanded', String(!hidden)); $('toggle-panel').setAttribute('aria-label', label); $('toggle-panel').title = label;
+  if(!hidden) $('inspector').querySelector('.insp-tabs button[aria-selected="true"]')?.focus({preventScroll: true});
 }
 $('toggle-panel').onclick = () => setPanel(!panelHidden);
-$('title').onclick = () => { if(selected && panelHidden) setPanel(false); };
+const PANEL_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="10" y1="2.5" x2="10" y2="13.5" stroke="currentColor" stroke-width="1.3"/></svg>';
 function stat(label, value) { const cell = el('div', undefined, 'insp-stat'); cell.append(el('span', label, 'info-label'), el('span', value, 'insp-value')); return cell; }
 async function inspectorCall(path, body, done) {
   try { const result = await api(path, body); if(result && result.id && result.revision !== undefined) updateAgent(result); render(); if(done) toast(done); }
@@ -692,7 +742,7 @@ function renderInspector() {
     controls.append(pause, end, archive);
   }
   for(const b of controls.querySelectorAll('button')) b.disabled ||= !online;
-  const hide = el('button', undefined, 'icon-button panel-close'); hide.innerHTML = $('toggle-panel').innerHTML; hide.title = 'Hide details panel'; hide.setAttribute('aria-label', 'Hide details panel'); hide.onclick = () => setPanel(true); head.prepend(hide);
+  const hide = el('button', undefined, 'icon-button panel-close'); hide.innerHTML = PANEL_ICON; hide.title = 'Hide details panel'; hide.setAttribute('aria-label', 'Hide details panel'); hide.onclick = () => setPanel(true); head.prepend(hide);
   head.append(controls); box.append(head);
   if(!details) { box.append(el('p', 'Loading details…', 'muted')); return; }
   if(details.error) { box.append(el('p', details.error, 'muted')); return; }
@@ -876,7 +926,7 @@ const ENGINE_MODES = {
 };
 function engineModelSelect(engine, agent, onPick) {
   const select = el('select', undefined, 'model-select'), current = agent.model_follows_default ? '' : agent.model;
-  for(const m of engine.models) select.add(new Option(m.label, m.id));
+  for(const m of engine.models) select.add(new Option(m.id === '' && engine.default_model ? `Default · ${engine.default_model}` : m.label, m.id));
   if(current && !engine.models.some(m => m.id === current)) select.add(new Option(current, current));
   select.add(new Option('Custom model…', '__custom__'));
   select.value = current;

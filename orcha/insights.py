@@ -215,6 +215,7 @@ def agent_details(daemon, agent_id):
         engine = {"id": state["engine"], "name": ENGINES[state["engine"]]["name"], "session": state.get("cli_session"), "cost_usd": usage.get("cost_usd", 0),
                   "runs": usage.get("runs", 0), "output_tokens": usage.get("output_tokens", 0), "models": ENGINES[state["engine"]]["models"],
                   "efforts": ENGINES[state["engine"]]["efforts"], "effort": state.get("effort"),
+                  "default_model": daemon.engine_defaults.get(state["engine"]),
                   "resolved_model": state.get("cli_model"), "permission_mode": args[3],
                   "budget": __import__("orcha.engines", fromlist=["x"]).budget_status(state),
                   "spend": {period: __import__("orcha.engines", fromlist=["x"]).spent(state, period) for period in ("day", "month", "total")}}

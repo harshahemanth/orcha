@@ -159,23 +159,50 @@ class Daemon:
         return self.store.root / "settings.json"
 
     def load_settings(self):
+        """Operator choices saved beside the agents (config.json stays untouched)."""
         try:
             value = json.loads(self.settings_path().read_text())
         except (OSError, ValueError):
-            return
-        if isinstance(value, dict) and isinstance(value.get("default_model"), str) and value["default_model"].strip():
-            self.config.model = self.config.model.override({"model": value["default_model"].strip()})
+            value = {}
+        self.settings = value if isinstance(value, dict) else {}
+        default = self.settings.get("default_model")
+        if isinstance(default, str) and default.strip():
+            self.config.model = self.config.model.override({"model": default.strip()})
+        defaults = self.settings.get("engine_defaults")
+        self.engine_defaults = {k: v for k, v in defaults.items() if isinstance(v, str) and v} if isinstance(defaults, dict) else {}
+
+    def save_settings(self):
+        from .store import atomic_json
+        self.settings["engine_defaults"] = self.engine_defaults
+        atomic_json(self.settings_path(), self.settings)
+
+    def republish_agents(self):
+        for state in self.store.all("agents"):
+            self.publish(state["id"], "status", self.public(state))
 
     def set_default_model(self, model):
-        """Operator choice saved beside the agents; config.json stays untouched."""
-        from .store import atomic_json
         if not isinstance(model, str) or not model.strip() or len(model) > 256:
             raise ValueError("Choose a model name between 1 and 256 characters")
         self.config.model = self.config.model.override({"model": model.strip()})
-        atomic_json(self.settings_path(), {"default_model": model.strip()})
-        for state in self.store.all("agents"):
-            self.publish(state["id"], "status", self.public(state))
+        self.settings["default_model"] = model.strip()
+        self.save_settings()
+        self.republish_agents()
         return {"default_model": self.config.model.model}
+
+    def set_engine_default(self, engine, model):
+        """Default model for Claude Code / Codex agents that don't pick their own. None uses the CLI's default."""
+        from .engines import ENGINES
+        if engine not in ENGINES:
+            raise KeyError(engine)
+        if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 256):
+            raise ValueError("Choose a model name between 1 and 256 characters")
+        if model:
+            self.engine_defaults[engine] = model.strip()
+        else:
+            self.engine_defaults.pop(engine, None)
+        self.save_settings()
+        self.republish_agents()
+        return {"engine": engine, "default_model": self.engine_defaults.get(engine)}
 
     def workdir(self, agent_id):
         path = self.store.directory("agents", agent_id) / "work"
@@ -201,7 +228,7 @@ class Daemon:
     def agent_model(self, state):
         if state.get("engine") in ("claude-code", "codex"):
             default = "Claude Code default" if state["engine"] == "claude-code" else "Codex default"
-            return (state.get("model") or {}).get("model") or state.get("cli_model") or default
+            return (state.get("model") or {}).get("model") or getattr(self, "engine_defaults", {}).get(state["engine"]) or state.get("cli_model") or default
         return self.config.model.override(state["model"]).model
 
     @staticmethod

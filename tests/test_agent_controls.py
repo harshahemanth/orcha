@@ -448,3 +448,36 @@ async def test_codex_turn_needs_clean_exit_and_completion(tmp_path, monkeypatch,
         assert (daemon.workdir("t") / "side-effect.txt").read_text() == "written\n"
     finally:
         await daemon.close()
+
+
+async def test_engine_default_model_applies_and_persists(tmp_path, monkeypatch):
+    import json as _json
+    config, log = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.set_default_model("qwen-local")  # Saving one default must not erase the other.
+        daemon.set_engine_default("claude-code", "opus")
+        daemon.spawn("follows", engine="claude-code")
+        daemon.spawn("pinned", engine="claude-code", model={"model": "haiku"})
+        assert daemon.public(daemon.store.get("agents", "follows"))["model"] == "opus"
+        daemon.message("follows", "go")
+        daemon.message("pinned", "go")
+        await until(lambda: len(log.read_text().splitlines()) == 2 if log.exists() else False, 10)
+        models = sorted(c[c.index("--model") + 1] for c in map(_json.loads, log.read_text().splitlines()))
+        assert models == ["haiku", "opus"]
+        with pytest.raises(KeyError):
+            daemon.set_engine_default("nope", "x")
+    finally:
+        await daemon.close()
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        assert daemon.engine_defaults == {"claude-code": "opus"} and daemon.config.model.model == "qwen-local"
+        daemon.set_engine_default("claude-code", None)
+        assert "claude-code" not in daemon.engine_defaults
+        daemon.message("follows", "again")
+        await until(lambda: len(log.read_text().splitlines()) == 3 and daemon.store.get("agents", "follows")["status"] == "Sleeping", 10)
+        assert "--model" not in _json.loads(log.read_text().splitlines()[-1])  # Back to Claude Code's own default.
+    finally:
+        await daemon.close()
