@@ -148,7 +148,9 @@ def agent_details(daemon, agent_id):
     if state["summary"]:
         context.append({"role": "user", "content": state["summary"]})
     context += [m for turn in state["turns"] for m in turn] + ((state.get("pending") or {}).get("inputs") or [])
-    used = len(json.dumps([context, schemas], ensure_ascii=False).encode())
+    from .limits import context_limits, estimate_tokens, reply_reserve
+    used = estimate_tokens(len(json.dumps([context, schemas], ensure_ascii=False).encode()))
+    limits = context_limits(cfg) if not state.get("engine") else None
 
     runs, current, started, last_active, compactions = [], None, None, None, 0
     for record in records(daemon, agent_id):
@@ -229,7 +231,9 @@ def agent_details(daemon, agent_id):
         "skill": skill.get("name"),
         "activity": {"created_at": state.get("created_at"), "last_active": state.get("last_active") or last_active,
                      "turns": len(runs), "steps": sum(r["steps"] for r in runs), "pending_messages": len(state["inbox"])},
-        "context": context_info if engine else {"used_tokens": used // 4, "limit_tokens": cfg.context_tokens, "max_output_tokens": cfg.max_tokens,
+        "context": context_info if engine else {"used_tokens": used, "limit_tokens": limits["effective"], "configured_tokens": limits["configured"],
+                    "model_max": limits["model_max"], "loaded": limits["loaded"], "source": limits["source"], "provider": cfg.provider,
+                    "reply_reserve": reply_reserve(limits["effective"], cfg.max_tokens),
                     "turns_in_memory": len(state["turns"]), "summarized": bool(state["summary"]), "compactions": compactions},
         "permissions": {"mode": permission_mode(policy_state["policy"]), "modes": PRESETS, **policy_state},
         "tools": sorted(tools, key=lambda t: (t["server"] or "", t["name"])),

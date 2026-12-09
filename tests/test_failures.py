@@ -76,7 +76,8 @@ async def test_context_compacts_whole_turns_but_archive_keeps_history(tmp_path):
     try:
         daemon.spawn("a")
         runner = daemon.runners["a"]
-        old = [[{"role": "user", "content": "historical " + "x" * 600}, {"role": "assistant", "content": "a"}] for _ in range(6)]
+        # ~6 × 700 tokens: more than a 2,048-token window holds, so older turns must be summarized.
+        old = [[{"role": "user", "content": "historical " + "x" * 2100}, {"role": "assistant", "content": "a"}] for _ in range(6)]
         runner.update("turn", lambda s: s.update(turns=old, pending={"inputs": [{"role": "user", "content": "current"}]}), {"messages": [m for t in old for m in t]})
         cfg = ModelConfig(context_tokens=2048, max_tokens=128)
         messages = await runner.compact(Echo(), runner.state(), "system", [], cfg)
@@ -84,7 +85,7 @@ async def test_context_compacts_whole_turns_but_archive_keeps_history(tmp_path):
         assert runner.state()["summary"] == "durable answer"
         assert messages[-1]["content"] == "current"
         archive = (tmp_path / "agents/a/archive.jsonl").read_text()
-        assert "historical " + "x" * 600 in archive
+        assert "historical " + "x" * 2100 in archive
     finally:
         await daemon.close()
 

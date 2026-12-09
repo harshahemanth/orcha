@@ -697,7 +697,8 @@ function renderCatalog() {
     const check = el('span', isDefault ? '✓' : '', 'model-check'); check.setAttribute('aria-hidden', 'true');
     const head = el('div', undefined, 'model-head'); head.append(check, el('strong', name, 'model-title'));
     const chips = el('div', undefined, 'model-chips');
-    for(const chip of [info.parameters, info.quantization, info.size ? gb(info.size) : null, info.family, info.context ? Math.round(info.context / 1024) + 'k ctx' : null].filter(Boolean)) chips.append(el('span', chip, 'chip'));
+    for(const chip of [info.parameters, info.quantization, info.size ? gb(info.size) : null, info.family, info.context ? 'max ' + kfmt(info.context) + ' ctx' : null].filter(Boolean)) chips.append(el('span', chip, 'chip'));
+    if(info.loaded_context) { const c = el('span', 'running at ' + kfmt(info.loaded_context) + ' ctx', 'chip' + (info.context && info.loaded_context < info.context ? ' warn-chip' : ' used')); c.title = info.context && info.loaded_context < info.context ? 'Ollama loaded this model with a smaller context than it supports. Set OLLAMA_CONTEXT_LENGTH and restart Ollama to raise it.' : 'Context Ollama is running this model with'; chips.append(c); }
     const used = users[name] || [];
     const foot = el('div', undefined, 'model-foot');
     foot.append(el('span', used.length ? 'Used by ' + used.join(', ') : 'Not used by any agent', 'muted small'));
@@ -879,8 +880,9 @@ function renderInspector() {
   if(!d.engine && (!catalogCache || Date.now() - catalogAt > 60000)) loadCatalog().then(() => { if(page === 'agent') renderInspector(); });
   const ctx = d.context, pct = ctx.limit_tokens ? Math.min(100, Math.round(ctx.used_tokens / ctx.limit_tokens * 100)) : 0;
   const bar = el('div', undefined, 'meter'); const fill = el('span'); fill.style.width = pct + '%'; if(pct > 75) fill.className = 'high'; bar.append(fill); bar.setAttribute('role', 'meter'); bar.setAttribute('aria-valuenow', String(pct)); bar.setAttribute('aria-label', 'Context window used');
-  model.append(el('div', 'Context window', 'info-label spaced'), ...(ctx.limit_tokens ? [bar] : []), el('p', ctx.limit_tokens ? `≈ ${kfmt(ctx.used_tokens)} of ${kfmt(ctx.limit_tokens)} tokens (${pct}%)` : `≈ ${kfmt(ctx.used_tokens)} tokens in the last request`, 'small'),
+  model.append(el('div', 'Context window', 'info-label spaced'), ...(ctx.limit_tokens ? [bar] : []), el('p', ctx.limit_tokens ? `≈ ${(ctx.limit_tokens < 100000 ? ctx.used_tokens.toLocaleString() : kfmt(ctx.used_tokens))} of ${(ctx.limit_tokens < 100000 ? ctx.limit_tokens.toLocaleString() : kfmt(ctx.limit_tokens))} tokens (${pct}%)` : `≈ ${kfmt(ctx.used_tokens)} tokens in the last request`, 'small'),
     el('p', d.engine ? `Managed by ${d.engine.name} · ${d.engine.runs} run${d.engine.runs === 1 ? '' : 's'}` : `${ctx.turns_in_memory} step${ctx.turns_in_memory === 1 ? '' : 's'} in memory · ${ctx.summarized ? 'older work summarized' : 'nothing summarized yet'}${ctx.compactions ? ' · ' + ctx.compactions + ' compaction' + (ctx.compactions === 1 ? '' : 's') : ''}`, 'muted small'));
+  if(!d.engine) { const note = contextNote(ctx, agent); if(note) model.append(el('p', note, 'muted small context-note')); }
   put('general', model);
 
   // Budget (Claude Code: dollars, Codex: tokens)
@@ -1068,6 +1070,17 @@ function budgetSection(agent, engine) {
 }
 function folderIcon() { const i = el('span', undefined, 'workdir-icon'); i.setAttribute('aria-hidden', 'true'); i.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>'; return i; }
 $('workdir').onclick = async () => { try { await navigator.clipboard.writeText($('workdir').dataset.path); toast('Folder path copied'); } catch(_) { toast($('workdir').dataset.path); } };
+function contextNote(ctx, agent) {
+  const k = n => n >= 1000 ? Math.round(n / 1000) + 'k' : String(n), parts = [];
+  if(ctx.source === 'loaded' && ctx.model_max && ctx.model_max > ctx.limit_tokens && ctx.limit_tokens === ctx.loaded)
+    parts.push(`Ollama is running ${agent.model} with ${ctx.loaded.toLocaleString()} tokens; the model supports ${k(ctx.model_max)}. Raise it with OLLAMA_CONTEXT_LENGTH and restart Ollama.`);
+  else if(ctx.source === 'last-loaded') parts.push(`Not loaded right now — using the ${ctx.limit_tokens.toLocaleString()} tokens Ollama last ran it with.`);
+  else if(ctx.source === 'ollama-default') parts.push(`Ollama hasn’t loaded ${agent.model} yet, so this assumes its default ${ctx.limit_tokens.toLocaleString()} tokens.`);
+  if(ctx.configured_tokens && ctx.limit_tokens === ctx.configured_tokens && ctx.source !== 'config' && (ctx.loaded || ctx.model_max || 0) > ctx.configured_tokens)
+    parts.push(`Capped at ${ctx.configured_tokens.toLocaleString()} by context_tokens in config.json.`);
+  if(ctx.reply_reserve) parts.push(`${ctx.reply_reserve.toLocaleString()} tokens are kept free for each reply; older history is summarized before it would be cut off.`);
+  return parts.join(' ');
+}
 function lockHint(agent) { const p = el('p', undefined, 'lock-hint'); p.append('Working now. Pause to change access. '); const b = el('button', 'Pause', 'link'); b.onclick = () => inspectorCall(`agents/${agent.id}/pause`, {}, 'Paused'); p.append(b); return p; }
 
 /* ---------- MCP dialog: quick add, paste config, manual ---------- */

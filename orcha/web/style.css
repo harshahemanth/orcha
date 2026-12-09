@@ -719,3 +719,5 @@ details.past > summary { cursor: pointer; list-style: none; }
 details.past > summary::-webkit-details-marker { display: none; }
 details.past > summary::before { content: "▸ "; font-size: 10px; }
 details.past[open] > summary::before { content: "▾ "; }
+.context-note { line-height: 1.5; }
+.chip.warn-chip { border-color: var(--amber); color: var(--amber); }

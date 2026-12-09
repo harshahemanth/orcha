@@ -157,6 +157,10 @@ async def ollama_details(cfg):
             response = await client.get(base + "/api/tags")
             response.raise_for_status()
             models = response.json().get("models", [])
+            try:
+                running = {m.get("name"): m.get("context_length") for m in (await client.get(base + "/api/ps")).json().get("models") or []}
+            except (httpx.HTTPError, ValueError):
+                running = {}
     except (httpx.HTTPError, ValueError, AttributeError):
         return {}
     result = {}
@@ -166,7 +170,8 @@ async def ollama_details(cfg):
         d = m.get("details") or {}
         result[m["name"]] = {"size": m.get("size"), "parameters": d.get("parameter_size") or None,
                              "quantization": d.get("quantization_level") or None, "family": d.get("family") or None,
-                             "format": d.get("format") or None, "context": d.get("context_length"), "modified": m.get("modified_at")}
+                             "format": d.get("format") or None, "context": d.get("context_length"), "modified": m.get("modified_at"),
+                             "loaded_context": running.get(m["name"])}
     return result
 
 
