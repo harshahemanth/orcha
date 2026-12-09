@@ -98,19 +98,44 @@ function renderDetails() {
     }
   }
 }
+let renderedCount = {}, openTools = new Set();
+function speaker(text) {
+  const match = /^\[([^\]]+)\] ([\s\S]*)$/.exec(text || '');
+  if(!match) return {who: 'You', text: text || ''};
+  const who = match[1] === 'operator' ? 'You' : match[1].startsWith('agent:') ? match[1].slice(6) : match[1].startsWith('schedule:') ? '◷ ' + match[1].slice(9) : match[1];
+  return {who, text: match[2]};
+}
 function renderOutput() {
   if(!selected) return;
-  const out = $('output'), nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 100;
+  const out = $('output'), nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 120;
+  for(const node of out.querySelectorAll('details.tool-call[open]')) openTools.add(node.dataset.key);
   const rows = [];
   for(const item of buffers[selected] || []) {
     if(item.event === 'history') rows.push({type: item.data.role, text: item.data.content});
-    if(item.event === 'tool_result') rows.push({type: 'tool', text: item.data.name + '\n' + JSON.stringify(item.data.result, null, 2)});
-    if(item.event === 'turn_end' && item.data.text) rows.push({type:'assistant', text:item.data.text});
+    if(item.event === 'tool_result') rows.push({type: 'tool', name: item.data.name, result: item.data.result});
+    if(item.event === 'turn_end' && item.data.text) rows.push({type: 'assistant', text: item.data.text});
   }
-  if(liveText[selected]) rows.push({type:'live', text:liveText[selected]});
+  const agent = agents.find(a => a.id === selected);
+  if(liveText[selected]) rows.push({type: 'live', text: liveText[selected]});
+  const previous = renderedCount[selected] ?? rows.length; renderedCount[selected] = rows.length;
   out.replaceChildren();
-  if(!rows.length) out.append(el('p','Ready for work. Send a message below.','muted'));
-  for(const row of rows) { const entry = el('div', undefined, 'entry ' + row.type); const label = row.type === 'live' ? (agents.find(a => a.id === selected)?.status === 'Running' ? 'Agent · streaming' : 'Partial output · paused') : row.type === 'user' ? 'Inbox' : row.type; entry.append(el('div', label, 'entry-label'), el('pre', row.text)); out.append(entry); }
+  if(!rows.length) { const empty = el('div', undefined, 'empty'); empty.append(el('span', '◈'), el('h2', 'Start the conversation'), el('p', 'Send ' + (agent?.id || 'this agent') + ' a task below. Replies, tool calls and files show up here.')); out.append(empty); return; }
+  rows.forEach((row, index) => {
+    const entry = el('div', undefined, 'entry ' + row.type + (index >= previous ? ' fresh' : ''));
+    if(row.type === 'tool') {
+      const key = index + ':' + row.name, ok = !(row.result && typeof row.result === 'object' && (row.result.error || row.result.denied));
+      const box = el('details', undefined, 'tool-call'); box.dataset.key = key; box.open = openTools.has(key);
+      const sum = el('summary'); sum.append(el('span', '⚙', 'muted'), el('span', row.name, 'tool-badge'), el('span', ok ? 'done' : 'failed', 'pill tool-state ' + (ok ? 'on' : 'bad')));
+      box.append(sum, el('pre', JSON.stringify(row.result, null, 2)));
+      box.addEventListener('toggle', () => { if(box.open) openTools.add(key); else openTools.delete(key); });
+      entry.append(box);
+    } else if(row.type === 'user') {
+      const msg = speaker(row.text); entry.append(el('div', msg.who, 'entry-label'), el('pre', msg.text));
+    } else {
+      entry.append(el('div', row.type === 'live' ? (agent?.status === 'Running' ? (agent.id + ' · writing') : (agent?.id || 'Agent') + ' · paused') : (agent?.id || 'Agent'), 'entry-label'), el('pre', row.text));
+    }
+    out.append(entry);
+  });
   if(nearBottom) out.scrollTop = out.scrollHeight;
 }
 function renderWorkflows() { for(const target of [$('workflows'), $('workflow-page-list')]) renderWorkflowsInto(target); updateNav(); }
@@ -206,6 +231,7 @@ for(const type of ['dragenter','dragover']) $('message-form').addEventListener(t
 for(const type of ['dragleave','drop']) $('message-form').addEventListener(type, e => { if(type === 'dragleave' && $('message-form').contains(e.relatedTarget)) return; $('message-form').classList.remove('dropping'); });
 $('message-form').addEventListener('drop', e => { if(e.dataTransfer.files.length && !$('attach').disabled) { e.preventDefault(); addFiles(e.dataTransfer.files); } });
 $('message').addEventListener('paste', e => { const files = [...(e.clipboardData?.files || [])]; if(files.length && !$('attach').disabled) { e.preventDefault(); addFiles(files); } });
+$('message').addEventListener('input', () => { const m = $('message'); m.style.height = 'auto'; m.style.height = Math.min(m.scrollHeight, 240) + 'px'; });
 $('message').addEventListener('keydown', e => { if(e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('message-form').requestSubmit(); });
 $('message-form').onsubmit = async event => {
   event.preventDefault(); if(!selected) return;
@@ -220,7 +246,7 @@ $('message-form').onsubmit = async event => {
       text = (text.trim() ? text.trim() + '\n\n' : 'Please look at the attached file' + (saved.length > 1 ? 's' : '') + '.\n\n') + `[Attached file${saved.length > 1 ? 's' : ''}, saved in your working directory]\n${lines}`;
     }
     await api(`agents/${selected}/${resolving ? 'answer' : 'message'}`, {text, ...(resolving ? {action:$('resolution').hidden ? null : $('resolution').value, request_id:agent.hand.tool?.request_id || null} : {})});
-    $('message').value = ''; $('resolution').value = ''; pending = []; renderAttachments(); scheduleArtifacts();
+    $('message').value = ''; $('message').style.height = ''; $('resolution').value = ''; pending = []; renderAttachments(); scheduleArtifacts();
   } catch(e) { error(e.message); }
   finally { $('send').textContent = 'Send ↗'; renderDetails(); }
 };
