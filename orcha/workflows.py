@@ -194,7 +194,8 @@ class Workflows:
                 except Exception as exc:
                     state = self.daemon.store.get("workflows", workflow_id)
                     step = next(s for s in state["steps"] if s["id"] == step_id)
-                    step.update(status="parked", retryable=True, assigned_agent=None,
+                    # Any gate already passed (its result is kept); a retry resumes at delivery, never re-runs it.
+                    step.update(status="parked", retryable=True, assigned_agent=None, retry_from="offer",
                                 reason=f"Offer failed: {exc}" if str(exc) else f"Offer failed: {type(exc).__name__}")
                     self.save(state, "offer_failed", {"step": step_id, "error": str(exc)})
                     continue
@@ -224,7 +225,8 @@ class Workflows:
         if decision == "retry_gate":
             if (actor is not None and actor != state["owner"]) or step["status"] != "parked" or not step.get("retryable"):
                 raise ValueError("Only the owner or operator can retry a parked step (failed gate or failed offer)")
-            step.update(status="pending", reason=None, retryable=False)
+            # A failed delivery resumes at the offer with the recorded gate result; a failed gate runs again.
+            step.update(status="offering" if step.get("retry_from") == "offer" else "pending", reason=None, retryable=False, retry_from=None)
             # Restore only descendants parked by dependency, never a declined offer.
             for descendant in state["steps"]:
                 if descendant["status"] == "parked" and (descendant.get("reason") or "").startswith("Upstream branch parked:"):

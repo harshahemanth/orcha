@@ -204,6 +204,8 @@ async def run_claude(runner, state, prompt, secret):
         return messages, {**usage_summary(result), "budget_stopped": True}
     if result.get("is_error") or str(result.get("subtype", "")).startswith("error"):
         raise RuntimeError("Claude Code: " + (final or result.get("subtype") or "error")[:500])
+    if process.returncode != 0:
+        raise RuntimeError(f"Claude Code exited with code {process.returncode} after reporting a result")
     messages.append({"role": "assistant", "content": final})
     return messages, usage_summary(result)
 
@@ -253,13 +255,14 @@ async def run_codex(runner, state, prompt, secret=None):
                                                    stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024, start_new_session=True)
     runner.cli_started = True
     messages, finals, usage, failure, stderr = [], [], {}, None, bytearray()
+    completed = False
 
     async def drain_stderr():
         while chunk := await process.stderr.read(4096):
             stderr.extend(chunk[:max(0, 8192 - len(stderr))])
 
     async def read():
-        nonlocal usage, failure
+        nonlocal usage, failure, completed
         await runner.emit("stream_start", {"attempt": 0})
         while line := await process.stdout.readline():
             try:
@@ -286,6 +289,7 @@ async def run_codex(runner, state, prompt, secret=None):
                 await runner.emit("tool_result", {"name": name, "result": record})
             elif kind == "turn.completed":
                 usage = event.get("usage") or {}
+                completed = True
             elif kind in ("turn.failed", "error"):
                 failure = (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else event.get("message") or event.get("error")
 
@@ -306,9 +310,12 @@ async def run_codex(runner, state, prompt, secret=None):
                 await process.wait()
         stderr_task.cancel()
         await asyncio.gather(stderr_task, return_exceptions=True)
-    if failure or (process.returncode and not finals):
-        detail = failure or stderr.decode(errors="replace").strip()[-500:]
-        raise RuntimeError(f"Codex: {detail}"[:600])
+    # A progress message is not a result: commit only a clean exit that reported turn.completed.
+    if failure or process.returncode != 0 or not completed:
+        tail = stderr.decode(errors="replace").strip()[-400:]
+        detail = failure or (f"exited with code {process.returncode} before finishing" if process.returncode != 0
+                             else "ended without reporting that the turn completed")
+        raise RuntimeError(f"Codex {detail}" + (f" ({tail})" if tail and not failure else ""))
     messages.append({"role": "assistant", "content": finals[-1] if finals else ""})
     return messages, {"cost_usd": 0, "context_tokens": usage.get("input_tokens") or 0, "context_window": None,
                       "output_tokens": usage.get("output_tokens") or 0, "turns": 1}

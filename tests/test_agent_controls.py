@@ -426,3 +426,25 @@ async def test_cli_failure_before_start_is_a_plain_error(tmp_path, monkeypatch):
         assert "not installed" in state["error"] and not state["pending"]["intent"] and state["hand"] is None
     finally:
         await daemon.close()
+
+
+@pytest.mark.parametrize("mode", ["START_THEN_DIE", "NO_COMPLETION"])
+async def test_codex_turn_needs_clean_exit_and_completion(tmp_path, monkeypatch, mode):
+    from pathlib import Path as _P
+    config, _ = fake_claude_config(tmp_path, monkeypatch)
+    config.engines["codex"] = {"command": str(_P(__file__).with_name("fake_codex.py"))}
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("t", kind="task", engine="codex", message="please " + mode)
+        await until(lambda: daemon.store.get("agents", "t")["status"] in ("Blocked", "Done", "Error", "Sleeping"), 10)
+        state = daemon.store.get("agents", "t")
+        # A progress message is not a result: the turn is not committed and the task is not Done.
+        assert state["status"] == "Blocked" and state["hand"]["kind"] == "uncertain_tool", state["status"]
+        assert not state["turns"] and state["pending"]["intent"]
+        assert (daemon.workdir("t") / "side-effect.txt").read_text() == "written\n"
+        daemon.answer("t", "Handled it myself", action="skip")
+        await until(lambda: daemon.store.get("agents", "t")["status"] == "Done", 10)
+        assert (daemon.workdir("t") / "side-effect.txt").read_text() == "written\n"
+    finally:
+        await daemon.close()

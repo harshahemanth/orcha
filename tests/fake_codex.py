@@ -15,6 +15,14 @@ if os.environ.get("FAKE_CODEX_LOG"):
 prompt = args[-1]
 thread = args[-2] if args[1] == "resume" else str(uuid.uuid4())
 emit = lambda e: print(json.dumps(e), flush=True)
+if "START_THEN_DIE" in prompt or "NO_COMPLETION" in prompt:
+    # Partial work, a progress message, then no turn.completed (and a crash exit for START_THEN_DIE).
+    with open("side-effect.txt", "a") as f:
+        f.write("written\n")
+    emit({"type": "thread.started", "thread_id": thread})
+    emit({"type": "turn.started"})
+    emit({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Starting work"}})
+    sys.exit(1 if "START_THEN_DIE" in prompt else 0)
 if "WRITE_THEN_FAIL" in prompt:
     with open("side-effect.txt", "a") as f:
         f.write("written\n")
