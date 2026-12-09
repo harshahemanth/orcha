@@ -46,8 +46,8 @@ async def test_schedule_runs_once_per_due_time_and_survives_restart(tmp_path):
     await until(lambda: daemon.store.get("agents", "worker")["status"] == "Sleeping")
     turn = daemon.store.get("agents", "worker")["turns"][0]
     assert "write the report" in turn[0]["content"] and "schedule:Soon" in turn[0]["content"]
-    assert any(n["kind"] == "schedule" for n in daemon.notifications.items())
-    assert any(n["kind"] == "reply" for n in daemon.notifications.items())
+    # Routine runs and replies do not notify; only things that need the operator do.
+    assert daemon.notifications.items() == []
 
     daily = daemon.schedules.create({"name": "Daily", "agent": "worker", "message": "daily", "cron": "0 9 * * *"})
     assert daily["next_run"] > time.time()
@@ -95,8 +95,12 @@ def test_schedule_search_approvals_notifications_api(tmp_path):
         assert client.post(f"/api/schedules/{sid}/delete").json()["deleted"] is True
         assert client.get("/api/schedules").json() == []
 
+        assert client.get("/api/notifications").json() == []
+        app.state.daemon.store.update("agents", "scout", "test", lambda s: None)
+        app.state.daemon.publish("scout", "status", {**app.state.daemon.public(app.state.daemon.store.get("agents", "scout")), "status": "Blocked", "hand": {"kind": "decision", "reason": "Pick one"}})
         notes = client.get("/api/notifications").json()
-        assert notes and client.post("/api/notifications/read", json={}).json()["unread"] == 0
+        assert [n["kind"] for n in notes] == ["attention"]
+        assert client.post("/api/notifications/read", json={}).json()["unread"] == 0
         assert client.get("/api/approvals").json() == {"pending": [], "history": []}
         overview = client.get("/api/models/overview").json()
         assert overview["default"]["model"] and overview["agents"][0]["id"] == "scout"

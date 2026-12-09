@@ -73,7 +73,7 @@ class Answer(Message):
 
 
 class ModelSelection(Command):
-    model: str = Field(min_length=1, max_length=256)
+    model: Optional[str] = Field(default=None, max_length=256)
 
 
 class Workflow(Command):
@@ -114,9 +114,42 @@ class NewServer(Command):
     trusted: bool = False
 
 
+class ImportServers(Command):
+    config: str = Field(min_length=1, max_length=100000)
+    trusted: bool = False
+
+
+class PresetServer(Command):
+    preset: str
+    inputs: dict = Field(default_factory=dict)
+    trusted: bool = False
+
+
 class Decision(Command):
     decision: str
     reason: str = ""
+
+
+async def ollama_details(cfg):
+    """Size, parameters and quantization from Ollama's native API; empty if unavailable."""
+    import httpx
+    base = cfg.base_url.rstrip("/").removesuffix("/v1")
+    try:
+        async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+            response = await client.get(base + "/api/tags")
+            response.raise_for_status()
+            models = response.json().get("models", [])
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return {}
+    result = {}
+    for m in models if isinstance(models, list) else []:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str):
+            continue
+        d = m.get("details") or {}
+        result[m["name"]] = {"size": m.get("size"), "parameters": d.get("parameter_size") or None,
+                             "quantization": d.get("quantization_level") or None, "family": d.get("family") or None,
+                             "format": d.get("format") or None, "context": d.get("context_length"), "modified": m.get("modified_at")}
+    return result
 
 
 def create_app(config, client_factory=None):
@@ -212,7 +245,7 @@ def create_app(config, client_factory=None):
 
     @app.post("/api/agents/{agent_id}/model")
     async def set_model(agent_id: str, command: ModelSelection):
-        return app.state.daemon.set_model(agent_id, command.model)
+        return app.state.daemon.set_model(agent_id, command.model or None)
 
     @app.post("/api/agents/{agent_id}/stop")
     async def stop(agent_id: str):
@@ -314,6 +347,27 @@ def create_app(config, client_factory=None):
         name = values.pop("name")
         return await app.state.daemon.mcp.add_server(name, values)
 
+    @app.get("/api/mcp/presets")
+    async def mcp_presets():
+        from .mcp import presets
+        return await asyncio.to_thread(presets)
+
+    @app.post("/api/mcp/import")
+    async def import_mcp(request: Request, command: ImportServers):
+        if not local(request):
+            raise PermissionError("MCP servers can only be added from this computer")
+        if not command.trusted:
+            raise ValueError("Confirm that you trust these servers: they run on this computer with your user's access")
+        return await app.state.daemon.mcp.import_servers(command.config, True)
+
+    @app.post("/api/mcp/preset", status_code=201)
+    async def preset_mcp(request: Request, command: PresetServer):
+        if not local(request):
+            raise PermissionError("MCP servers can only be added from this computer")
+        if not command.trusted:
+            raise ValueError("Confirm that you trust this server: it runs on this computer with your user's access")
+        return await app.state.daemon.mcp.add_preset(command.preset, command.inputs, True)
+
     @app.post("/api/mcp/{name}/delete")
     async def remove_mcp(request: Request, name: str):
         if not local(request):
@@ -374,10 +428,18 @@ def create_app(config, client_factory=None):
         daemon = app.state.daemon
         cfg = daemon.config.model
         catalog = await discover_models(cfg)
+        catalog["details"] = await ollama_details(cfg) if cfg.provider == "ollama" else {}
         return {"default": {"provider": cfg.provider, "base_url": cfg.base_url, "model": cfg.model,
                             "context_tokens": cfg.context_tokens, "max_tokens": cfg.max_tokens},
                 "catalog": catalog,
-                "agents": [{"id": a["id"], "model": a["model"], "provider": a["model_provider"], "status": a["status"]} for a in daemon.who()]}
+                "agents": [{"id": a["id"], "model": a["model"], "provider": a["model_provider"], "status": a["status"],
+                            "follows_default": a["model_follows_default"], "archived": a["archived"]} for a in daemon.who()]}
+
+    @app.post("/api/models/default")
+    async def set_default_model(command: ModelSelection):
+        if not command.model:
+            raise ValueError("Choose a model")
+        return app.state.daemon.set_default_model(command.model)
 
     @app.get("/api/workflows")
     async def workflows():

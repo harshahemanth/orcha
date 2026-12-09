@@ -4,6 +4,8 @@ import uuid
 
 FEED = "feed"
 LIMIT = 200
+# Only things the operator must act on. Replies and routine completions are not notifications.
+ACTIONABLE = ("approval", "attention", "error")
 
 
 class Notifications:
@@ -14,14 +16,17 @@ class Notifications:
 
     def items(self):
         try:
-            return self.daemon.store.get("notifications", FEED)["items"]
+            items = self.daemon.store.get("notifications", FEED)["items"]
         except KeyError:
             return []
+        return [item for item in items if item["kind"] in ACTIONABLE]
 
     def unread(self):
         return sum(1 for item in self.items() if not item["read"])
 
     def add(self, kind, title, body="", agent=None, ref=None):
+        if kind not in ACTIONABLE:
+            return None
         item = {"id": uuid.uuid4().hex[:12], "time": time.time(), "kind": kind, "title": title,
                 "body": (body or "")[:2000], "agent": agent, "ref": ref, "read": False}
         items = (self.items() + [item])[-LIMIT:]
@@ -65,7 +70,3 @@ class Notifications:
             self.add("error", f"{agent} hit an error", public.get("error") or "", agent)
         elif status == "Refused":
             self.add("error", f"{agent}: model refused", "The model declined the request.", agent)
-        elif before and before[0] == "Running" and status == "Done":
-            self.add("done", f"{agent} finished", "The agent completed or was stopped.", agent)
-        elif before and before[0] == "Running" and status == "Sleeping":
-            self.add("reply", f"{agent} replied", "Open the agent to read its response.", agent)

@@ -80,6 +80,28 @@ class Permissions:
             decisions.append(p["tools"].get(tool.name, default))
         return max(decisions, key=RANK.__getitem__)
 
+    def blocked_by(self, state, tool):
+        """Why a tool is off for this agent, or None. Explains the first rule that denies it."""
+        for depth, ancestor in enumerate(self.chain(state)):
+            where = "parent" if depth else "self"
+            p = policy(ancestor.get("permissions", self.daemon.config.permissions))
+            skill = ancestor.get("skill") or {}
+            allowed = skill.get("allowed_tools")
+            servers = set(skill.get("mcp_servers", [])) | set(ancestor.get("mcp_servers") or [])
+            if allowed is not None and tool.name not in allowed:
+                return {"reason": "skill", "agent": ancestor["id"]}
+            if tool.server and tool.server not in servers:
+                return {"reason": "mcp_detached", "agent": ancestor["id"]}
+            for setting, blocked in (("files", tool.name == "write_file" and p["files"] == "read-only"),
+                                     ("shell", tool.name == "run_shell" and p["shell"] == "deny"),
+                                     ("spawn", tool.name == "spawn_agent" and not p["spawn"]),
+                                     ("mcp", bool(tool.server) and p["mcp"] == "deny")):
+                if blocked:
+                    return {"reason": setting if where == "self" else "parent", "setting": setting, "agent": ancestor["id"]}
+            if p["tools"].get(tool.name) == "deny":
+                return {"reason": "rule" if where == "self" else "parent", "agent": ancestor["id"]}
+        return None
+
     def read_only(self, state):
         return any(policy(s.get("permissions", self.daemon.config.permissions))["files"] == "read-only" for s in self.chain(state))
 

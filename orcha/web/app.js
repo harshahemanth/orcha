@@ -1,4 +1,4 @@
-/* Pure client: all operational state comes from the daemon. No localStorage. */
+/* Pure client: all operational state comes from the daemon. Browser storage holds only the theme choice (see theme.js). */
 const $ = id => document.getElementById(id);
 let token = '', socket, reconnect, selected = null, agents = [], buffers = {}, liveText = {}, workflows = [], online = false, rendering = false;
 let editingAgent = null;
@@ -443,7 +443,7 @@ const NOTE_ICONS = {approval:'✓', attention:'🙋', error:'⚠', done:'○', r
 function renderNotifications() {
   const list = $('notification-list'); list.replaceChildren();
   const unread = notifications.filter(n => !n.read).length;
-  $('notifications-subtitle').textContent = notifications.length ? `${unread} unread · ${notifications.length} total` : 'Approvals, questions, errors, replies and schedule runs appear here.';
+  $('notifications-subtitle').textContent = notifications.length ? `${unread} unread · ${notifications.length} total` : 'Only things that need you appear here: approvals, questions and errors.';
   for(const b of document.querySelectorAll('#notifications-page .filters button')) b.setAttribute('aria-pressed', String(b.dataset.filter === noteFilter));
   updateDesktopButton();
   const shown = [...notifications].reverse().filter(n => !noteFilter || (noteFilter === 'unread' ? !n.read : n.kind === noteFilter));
@@ -465,7 +465,7 @@ $('read-all').onclick = async () => { try { await api('notifications/read', {});
 $('clear-notifications').onclick = async () => { if(!notifications.length || !confirm('Clear all notifications?')) return; try { await api('notifications/clear', {}); notifications = []; updateNav(); renderNotifications(); } catch(e) { error(e.message); } };
 function updateDesktopButton() { const b = $('desktop-alerts'); if(!('Notification' in window)) { b.hidden = true; return; } b.textContent = Notification.permission === 'granted' ? 'Desktop alerts on' : Notification.permission === 'denied' ? 'Desktop alerts blocked' : 'Enable desktop alerts'; b.disabled = Notification.permission !== 'default'; }
 $('desktop-alerts').onclick = async () => { try { await Notification.requestPermission(); } catch(_) {} updateDesktopButton(); };
-function desktopAlert(n) { try { if('Notification' in window && Notification.permission === 'granted' && (document.hidden || page !== 'notifications') && ['approval','attention','error','schedule','done'].includes(n.kind)) new Notification('Orcha · ' + n.title, {body: n.body, tag: n.id}); } catch(_) {} }
+function desktopAlert(n) { try { if('Notification' in window && Notification.permission === 'granted' && (document.hidden || page !== 'notifications') && ['approval','attention','error'].includes(n.kind)) new Notification('Orcha · ' + n.title, {body: n.body, tag: n.id}); } catch(_) {} }
 
 /* ---------- Approvals ---------- */
 async function loadApprovals() { try { approvals = await api('approvals'); renderApprovals(); } catch(e) { if(page === 'approvals') error(e.message); } }
@@ -498,35 +498,85 @@ function renderApprovals() {
 }
 $('refresh-approvals').onclick = loadApprovals;
 
-/* ---------- Models ---------- */
+/* ---------- Models: catalog with a default check mark, per-agent switching ---------- */
+let catalogCache = null, catalogAt = 0;
+async function loadCatalog(force) {
+  if(!force && catalogCache && Date.now() - catalogAt < 60000) return catalogCache;
+  try { catalogCache = await api('models'); catalogAt = Date.now(); } catch(e) { catalogCache = catalogCache || {models: [], configured_model: '', error: e.message}; catalogAt = Date.now(); }
+  return catalogCache;
+}
 async function loadModels2() {
   $('models-subtitle').textContent = 'Loading…';
-  try { modelOverview = await api('models/overview'); renderModels(); } catch(e) { $('models-subtitle').textContent = e.message; }
+  try { modelOverview = await api('models/overview'); catalogCache = {...modelOverview.catalog, configured_model: modelOverview.default.model}; catalogAt = Date.now(); renderModels(); }
+  catch(e) { $('models-subtitle').textContent = e.message; }
+}
+function gb(bytes) { return bytes >= 1e9 ? (bytes / 1e9).toFixed(1) + ' GB' : bytes >= 1e6 ? Math.round(bytes / 1e6) + ' MB' : ''; }
+async function setDefaultModel(name) {
+  const followers = modelOverview.agents.filter(a => a.follows_default && !a.archived).map(a => a.id);
+  if(followers.length && !confirm(`Make ${name} the default?\n\n${followers.join(', ')} ${followers.length === 1 ? 'follows' : 'follow'} the default and will switch at the next step. Agents with their own model stay as they are.`)) return;
+  try { await api('models/default', {model: name}); toast(name + ' is now the default'); await loadModels2(); scheduleDetails(0); } catch(e) { error(e.message); }
+}
+async function setAgentModel(id, model) {
+  try { updateAgent(await api(`agents/${id}/model`, {model: model || null})); render(); toast(`${id} → ${model || 'default model'} · from the next step`); scheduleDetails(0); if(page === 'models') loadModels2(); }
+  catch(e) { error(e.message); }
+}
+function modelSelect(current, followsDefault, defaultModel, models, onPick) {
+  const select = el('select', undefined, 'model-select');
+  select.add(new Option('Default · ' + defaultModel, ''));
+  const names = [...new Set([...models, ...(followsDefault || models.includes(current) ? [] : [current])])];
+  for(const name of names) select.add(new Option(name + (models.includes(name) ? '' : ' (not installed)'), name));
+  select.add(new Option('Custom model…', '__custom__'));
+  select.value = followsDefault ? '' : current;
+  select.onchange = () => { if(select.value === '__custom__') { select.value = followsDefault ? '' : current; onPick('__custom__'); } else onPick(select.value); };
+  return select;
 }
 function renderModels() {
   const o = modelOverview; if(!o) return;
-  $('models-subtitle').textContent = `${o.default.provider} · default ${o.default.model}` + (o.catalog.error ? ' · ' + o.catalog.error : ` · ${o.catalog.models.length} available`);
-  badge('model-count', '');
-  const grid = $('model-default'); grid.replaceChildren();
-  for(const [label, value] of [['Provider', o.default.provider], ['Default model', o.default.model], ['Endpoint', o.default.base_url], ['Context', o.default.context_tokens.toLocaleString() + ' tokens'], ['Max output', o.default.max_tokens.toLocaleString() + ' tokens']]) { const cell = el('div', undefined, 'info'); cell.append(el('span', label, 'info-label'), el('span', value, 'info-value')); grid.append(cell); }
-  grid.append(el('p', 'The default model and provider come from config.json. Change an agent’s model below; it applies from the agent’s next turn.', 'muted info-note'));
-  const rows = $('model-agents'); rows.replaceChildren();
-  if(!o.agents.length) rows.append(el('p', 'No agents yet.', 'muted'));
-  for(const a of o.agents) { const row = el('div', undefined, 'history-row'); const change = el('button', 'Change model'); change.onclick = () => openModel(a.id); row.append(el('strong', a.id, 'history-what'), el('span', a.model + (a.model === o.default.model ? ' · default' : ''), 'model-name'), change); rows.append(row); }
+  const details = o.catalog.details || {}, models = o.catalog.models;
+  $('models-subtitle').textContent = `${o.default.provider} · ${o.default.base_url}`;
+  const warn = $('model-warning'); warn.replaceChildren();
+  if(o.catalog.error) warn.append(el('p', o.catalog.error, 'banner warn'));
+  else if(!models.includes(o.default.model)) warn.append(el('p', `The default model “${o.default.model}” isn’t available from ${o.default.provider}. Pick one below.`, 'banner warn'));
   renderCatalog();
+  const rows = $('model-agents'); rows.replaceChildren();
+  const live = o.agents.filter(a => !a.archived);
+  if(!live.length) rows.append(el('p', 'No agents yet.', 'muted'));
+  for(const a of live) {
+    const row = el('div', undefined, 'history-row');
+    const name = el('strong', a.id, 'history-what'); name.style.cursor = 'pointer'; name.onclick = () => choose(a.id);
+    row.append(name, modelSelect(a.model, a.follows_default, o.default.model, models, v => v === '__custom__' ? openModel(a.id) : setAgentModel(a.id, v)));
+    rows.append(row);
+  }
+  const grid = $('model-default'); grid.replaceChildren();
+  for(const [label, value] of [['Provider', o.default.provider], ['Endpoint', o.default.base_url], ['Context window', o.default.context_tokens.toLocaleString() + ' tokens'], ['Max output', o.default.max_tokens.toLocaleString() + ' tokens']]) { const cell = el('div', undefined, 'info'); cell.append(el('span', label, 'info-label'), el('span', value, 'info-value')); grid.append(cell); }
+  grid.append(el('p', 'Provider, endpoint and limits come from config.json. The default model you pick here is saved in Orcha’s data folder.', 'muted info-note'));
 }
 function renderCatalog() {
-  const o = modelOverview, q = $('catalog-filter').value.trim().toLowerCase(), list = $('model-catalog'); list.replaceChildren();
+  const o = modelOverview; if(!o) return;
+  const details = o.catalog.details || {}, q = $('catalog-filter').value.trim().toLowerCase(), list = $('model-catalog'); list.replaceChildren();
   const models = o.catalog.models.filter(m => !q || m.toLowerCase().includes(q));
-  $('catalog-count').textContent = o.catalog.models.length ? `(${o.catalog.models.length})` : '';
-  if(o.catalog.error) list.append(el('p', o.catalog.error, 'muted'));
-  else if(!models.length) list.append(el('p', 'No models match.', 'muted'));
-  const used = new Set(o.agents.map(a => a.model));
-  for(const m of models.slice(0, 500)) list.append(el('span', m, 'chip' + (m === o.default.model ? ' default' : used.has(m) ? ' used' : '')));
+  $('catalog-count').textContent = o.catalog.models.length ? `${models.length} of ${o.catalog.models.length}` : '';
+  if(!models.length) { list.append(el('p', o.catalog.models.length ? 'No models match.' : 'No models available from the provider.', 'muted')); return; }
+  const users = {}; for(const a of o.agents.filter(a => !a.archived)) (users[a.model] ||= []).push(a.id);
+  for(const name of [...models].sort((a, b) => (b === o.default.model) - (a === o.default.model) || a.localeCompare(b))) {
+    const info = details[name] || {}, isDefault = name === o.default.model;
+    const card = el('div', undefined, 'model-card' + (isDefault ? ' is-default' : '')); card.setAttribute('role', 'listitem');
+    const check = el('span', isDefault ? '✓' : '', 'model-check'); check.setAttribute('aria-hidden', 'true');
+    const head = el('div', undefined, 'model-head'); head.append(check, el('strong', name, 'model-title'));
+    const chips = el('div', undefined, 'model-chips');
+    for(const chip of [info.parameters, info.quantization, info.size ? gb(info.size) : null, info.family, info.context ? Math.round(info.context / 1024) + 'k ctx' : null].filter(Boolean)) chips.append(el('span', chip, 'chip'));
+    const used = users[name] || [];
+    const foot = el('div', undefined, 'model-foot');
+    foot.append(el('span', used.length ? 'Used by ' + used.join(', ') : 'Not used by any agent', 'muted small'));
+    if(isDefault) foot.append(el('span', 'Default', 'pill on'));
+    else { const b = el('button', 'Set as default'); b.onclick = () => setDefaultModel(name); foot.append(b); }
+    card.append(head, ...(chips.children.length ? [chips] : []), foot);
+    list.append(card);
+  }
 }
 $('catalog-filter').oninput = renderCatalog;
 $('refresh-models').onclick = loadModels2;
-$('model-form').addEventListener('submit', () => setTimeout(() => { if(page === 'models') loadModels2(); }, 400));
+$('model-form').addEventListener('submit', () => setTimeout(() => { if(page === 'models') loadModels2(); scheduleDetails(0); }, 400));
 
 /* ---------- Search ---------- */
 function highlight(text, query) {
@@ -562,8 +612,10 @@ let details = null, detailsFor = null, detailsTimer = null, detailsRequest = 0;
 function scheduleDetails(delay = 300) { clearTimeout(detailsTimer); detailsTimer = setTimeout(loadDetails, delay); }
 function syncAside() {
   const show = page === 'agent' && !!agents.find(a => a.id === selected);
-  $('inspector').hidden = !show; $('overview').hidden = show;
-  document.querySelector('main').classList.toggle('panel-hidden', panelHidden && page === 'agent');
+  // The right column is only the agent details panel; other pages use the full width.
+  $('inspector').hidden = !show; $('overview').hidden = true;
+  document.querySelector('main').classList.toggle('panel-hidden', !show || panelHidden);
+  $('toggle-panel').hidden = !show || !panelHidden;
   if(show && detailsFor !== selected) { details = null; detailsFor = selected; renderInspector(); scheduleDetails(0); }
 }
 async function loadDetails() {
@@ -584,9 +636,9 @@ function section(title, extra) {
   return box;
 }
 function setPanel(hidden) {
-  panelHidden = hidden; document.querySelector('main').classList.toggle('panel-hidden', hidden && page === 'agent');
+  panelHidden = hidden;
   const label = hidden ? 'Show details panel' : 'Hide details panel';
-  $('toggle-panel').hidden = !hidden;
+  syncAside();
   $('toggle-panel').setAttribute('aria-expanded', String(!hidden)); $('toggle-panel').setAttribute('aria-label', label); $('toggle-panel').title = label;
 }
 function stat(label, value) { const cell = el('div', undefined, 'insp-stat'); cell.append(el('span', label, 'info-label'), el('span', value, 'insp-value')); return cell; }
@@ -629,8 +681,13 @@ function renderInspector() {
   act.append(grid); box.append(act);
 
   // Model + context
-  const modelBtn = el('button', 'Change', 'link'); modelBtn.onclick = () => openModel(agent.id);
-  const model = section('Model', modelBtn); model.append(el('p', agent.model, 'model-name'), el('p', agent.model_provider, 'muted small'));
+  const model = section('Model');
+  const picker = el('div', undefined, 'model-picker');
+  const cat = catalogCache || {models: [], configured_model: ''};
+  const pick = modelSelect(agent.model, agent.model_follows_default, cat.configured_model || agent.model, cat.models || [], v => v === '__custom__' ? openModel(agent.id) : setAgentModel(agent.id, v));
+  pick.disabled = !online || agent.archived; pick.setAttribute('aria-label', 'Model for ' + agent.id);
+  picker.append(pick); model.append(picker, el('p', agent.model_provider + (agent.status === 'Running' ? ' · switching applies from the next step' : ' · switch anytime, even mid-task'), 'muted small'));
+  if(!catalogCache || Date.now() - catalogAt > 60000) loadCatalog().then(() => { if(page === 'agent') renderInspector(); });
   const ctx = d.context, pct = Math.min(100, Math.round(ctx.used_tokens / ctx.limit_tokens * 100));
   const bar = el('div', undefined, 'meter'); const fill = el('span'); fill.style.width = pct + '%'; if(pct > 75) fill.className = 'high'; bar.append(fill); bar.setAttribute('role', 'meter'); bar.setAttribute('aria-valuenow', String(pct)); bar.setAttribute('aria-label', 'Context window used');
   model.append(el('div', 'Context window', 'info-label spaced'), bar, el('p', `≈ ${kfmt(ctx.used_tokens)} of ${kfmt(ctx.limit_tokens)} tokens (${pct}%)`, 'small'),
@@ -659,14 +716,29 @@ function renderInspector() {
   for(const tool of d.tools) {
     const g = tool.server ? 'MCP · ' + tool.server : 'Built-in';
     if(g !== group) { group = g; list.append(el('div', g, 'info-label spaced')); }
+    const block = tool.blocked_by, own = block && ['files','shell','spawn','mcp'].includes(block.reason);
     const row = el('div', undefined, 'tool-row' + (tool.effective === 'deny' ? ' off' : ''));
-    const label = el('span', tool.name.replace(/^mcp_[^_]+_/, ''), 'tool-name'); label.title = tool.description;
+    const label = el('span', undefined, 'tool-label'); label.title = tool.description;
+    label.append(el('span', tool.name.replace(/^mcp_[^_]+_/, ''), 'tool-name'));
+    const why = !block || block.reason === 'rule' ? '' : own ? BLOCK_TEXT[block.reason] : block.reason === 'parent' ? 'Limited by parent agent ' + block.agent : block.reason === 'skill' ? 'Not allowed by this agent’s skill' : 'MCP server not attached';
     const select = el('select'); select.setAttribute('aria-label', 'Rule for ' + tool.name);
-    for(const [value, text] of [['', 'Default · ' + (tool.override ? '' : tool.effective)], ['allow','Allow'], ['ask','Ask first'], ['deny','Off']]) select.add(new Option(text.replace(' · ', tool.override ? '' : ' · ').replace(/ · $/, ''), value));
-    select.value = tool.override || ''; select.disabled = locked || !online || agent.archived;
-    if(tool.override && tool.effective !== tool.override) select.title = 'Effective: ' + tool.effective + ' (a stricter setting applies)';
-    select.onchange = () => { const p = structuredClone(d.permissions.policy); if(select.value) p.tools[tool.name] = select.value; else delete p.tools[tool.name]; inspectorCall(`agents/${agent.id}/permissions`, {permissions: p}, tool.name + ': ' + (select.value || 'default')); };
-    row.append(label, select); list.append(row);
+    const defaultText = tool.effective === 'deny' && !tool.override ? 'Off' : 'Default · ' + (tool.effective === 'ask' ? 'ask' : tool.effective === 'deny' ? 'off' : 'allow');
+    for(const [value, text] of [['', defaultText], ['allow','Allow'], ['ask','Ask first'], ['deny','Off']]) select.add(new Option(text, value));
+    select.value = tool.override || '';
+    const fixedElsewhere = block && !own && block.reason !== 'rule';
+    select.disabled = locked || !online || agent.archived || fixedElsewhere;
+    if(fixedElsewhere) select.title = why;
+    select.onchange = () => {
+      const p = structuredClone(d.permissions.policy), value = select.value;
+      if(value) p.tools[tool.name] = value; else delete p.tools[tool.name];
+      // Allow/Ask must actually enable the tool: switch its category back on.
+      if(value === 'allow' || value === 'ask') enableCategory(p, tool);
+      inspectorCall(`agents/${agent.id}/permissions`, {permissions: p}, tool.name.replace(/^mcp_[^_]+_/, '') + ': ' + ({allow:'allowed', ask:'asks first', deny:'off', '':'default'}[value]));
+    };
+    const controls = el('span', undefined, 'tool-controls');
+    if(own && !locked && online && !agent.archived) { const on = el('button', 'Turn on', 'link'); on.onclick = () => { const p = structuredClone(d.permissions.policy); enableCategory(p, tool); if(p.tools[tool.name] === 'deny') delete p.tools[tool.name]; inspectorCall(`agents/${agent.id}/permissions`, {permissions: p}, BLOCK_ON[block.reason]); }; controls.append(on); }
+    controls.append(select);
+    row.append(label, controls); if(why) row.append(el('span', why, 'tool-why')); list.append(row);
   }
   tools.append(list);
   if(locked) tools.append(lockHint(agent));
@@ -706,30 +778,96 @@ function renderInspector() {
   }
   box.append(runs);
 }
+const BLOCK_TEXT = {files: 'Off · workspace is read only', shell: 'Off · shell commands are disabled', spawn: 'Off · child agents are disabled', mcp: 'Off · MCP tools are disabled'};
+const BLOCK_ON = {files: 'File writing turned on', shell: 'Shell commands turned on', spawn: 'Child agents turned on', mcp: 'MCP tools turned on (ask first)'};
+function enableCategory(p, tool) {
+  if(tool.name === 'write_file') p.files = 'read-write';
+  if(tool.name === 'run_shell') p.shell = 'sandbox';
+  if(tool.name === 'spawn_agent') p.spawn = true;
+  if(tool.server) p.mcp = 'ask';
+}
 function lockHint(agent) { const p = el('p', undefined, 'lock-hint'); p.append('Working now. Pause to change access. '); const b = el('button', 'Pause', 'link'); b.onclick = () => inspectorCall(`agents/${agent.id}/pause`, {}, 'Paused'); p.append(b); return p; }
 
-/* ---------- MCP dialog ---------- */
-let mcpFor = null;
-function openMcp(agentId) { mcpFor = agentId; $('mcp-form').reset(); $('mcp-timeout').value = 30; $('mcp-attach-agent').textContent = agentId; $('mcp-attach').checked = true; $('mcp-dialog').showModal(); $('mcp-name').focus(); }
-$('toggle-panel').onclick = () => setPanel(!panelHidden);
-$('title').onclick = () => { if(selected && panelHidden) setPanel(false); };
+/* ---------- MCP dialog: quick add, paste config, manual ---------- */
+let mcpFor = null, mcpTab = 'quick', mcpPresets = [], mcpPreset = null, pasteTimer = null;
+function setMcpTab(tab) {
+  mcpTab = tab;
+  for(const b of document.querySelectorAll('[data-mcp-tab]')) b.setAttribute('aria-selected', String(b.dataset.mcpTab === tab));
+  for(const panel of document.querySelectorAll('[data-mcp-panel]')) panel.hidden = panel.dataset.mcpPanel !== tab;
+  $('save-mcp').textContent = tab === 'paste' ? 'Add servers' : 'Add server';
+  $('mcp-results').replaceChildren();
+}
+for(const b of document.querySelectorAll('[data-mcp-tab]')) b.onclick = () => setMcpTab(b.dataset.mcpTab);
+async function openMcp(agentId) {
+  mcpFor = agentId; $('mcp-form').reset(); $('mcp-timeout').value = 30; $('mcp-attach-agent').textContent = agentId; $('mcp-attach').checked = true;
+  mcpPreset = null; $('mcp-preset-inputs').replaceChildren(); $('mcp-paste-preview').textContent = '';
+  setMcpTab('quick'); $('mcp-dialog').showModal();
+  $('mcp-presets').replaceChildren(el('p', 'Checking what’s installed…', 'muted'));
+  try { mcpPresets = await api('mcp/presets'); } catch(e) { mcpPresets = []; }
+  renderPresets();
+}
+function renderPresets() {
+  const grid = $('mcp-presets'); grid.replaceChildren();
+  const existing = new Set((details?.mcp || []).map(s => s.name));
+  for(const preset of mcpPresets) {
+    const card = el('button', undefined, 'preset' + (mcpPreset === preset.id ? ' selected' : '')); card.type = 'button';
+    card.setAttribute('role', 'radio'); card.setAttribute('aria-checked', String(mcpPreset === preset.id)); card.disabled = !preset.ready;
+    const top = el('span', undefined, 'preset-top'); top.append(el('strong', preset.name));
+    if(existing.has(preset.id)) top.append(el('span', 'Added', 'pill on')); else if(!preset.ready) top.append(el('span', 'Needs setup', 'pill warn'));
+    card.append(top, el('span', preset.description, 'preset-desc'), el('code', [preset.command, ...preset.args].join(' '), 'preset-cmd'));
+    if(!preset.ready && preset.install_hint) card.append(el('span', preset.install_hint, 'preset-hint'));
+    card.onclick = () => { mcpPreset = preset.id; renderPresets(); renderPresetInputs(); };
+    grid.append(card);
+  }
+}
+function renderPresetInputs() {
+  const box = $('mcp-preset-inputs'); box.replaceChildren();
+  const preset = mcpPresets.find(p => p.id === mcpPreset); if(!preset) return;
+  for(const spec of preset.inputs) { const label = el('label', spec.label); const input = el('input'); input.dataset.key = spec.key; input.placeholder = spec.placeholder || ''; input.spellcheck = false; label.append(input); box.append(label); }
+  box.querySelector('input')?.focus();
+}
+$('mcp-paste').oninput = () => { clearTimeout(pasteTimer); pasteTimer = setTimeout(previewPaste, 250); };
+function previewPaste() {
+  const text = $('mcp-paste').value.trim(), out = $('mcp-paste-preview'); if(!text) { out.textContent = ''; return; }
+  try {
+    if(!'{['.includes(text[0])) { out.textContent = 'Will add 1 server from this command.'; return; }
+    let v = JSON.parse(text); v = v.mcpServers || v.servers || v;
+    const names = v.command || v.url ? ['1 server'] : Object.keys(v);
+    out.textContent = names.length ? 'Will add: ' + names.join(', ') : 'No servers found in this JSON.';
+  } catch(e) { out.textContent = 'Not valid JSON yet: ' + e.message; }
+}
 $('cancel-mcp').onclick = () => $('mcp-dialog').close();
 $('mcp-form').onsubmit = async event => {
   event.preventDefault();
-  const lines = id => $(id).value.split('\n').map(x => x.trim()).filter(Boolean), env = {};
-  for(const line of lines('mcp-env')) { const i = line.indexOf('='); if(i < 1) { error('Environment lines must look like KEY=value'); return; } env[line.slice(0, i).trim()] = line.slice(i + 1); }
-  const body = {name: $('mcp-name').value.trim(), command: $('mcp-command').value.trim(), args: lines('mcp-args'), env, cwd: $('mcp-cwd').value.trim() || null, timeout: +$('mcp-timeout').value || 30, trusted: $('mcp-trusted').checked};
-  $('save-mcp').disabled = true; $('save-mcp').textContent = 'Connecting…';
+  if(!$('mcp-trusted').checked) { error('Tick “I trust this server” to continue.'); $('mcp-trusted').focus(); return; }
+  const save = $('save-mcp'), label = save.textContent; save.disabled = true; save.textContent = 'Connecting…';
+  const results = $('mcp-results'); results.replaceChildren();
+  let added = [];
   try {
-    const server = await api('mcp', body);
-    if(server.error) error(`${server.name} was added but did not connect: ${server.error}`); else toast(`${server.name} connected · ${server.tools.length} tools`);
-    if($('mcp-attach').checked && mcpFor) {
-      const current = (details?.mcp || []).filter(s => s.attached && !s.from_skill).map(s => s.name);
-      try { updateAgent(await api(`agents/${mcpFor}/mcp`, {servers: [...current, server.name]})); } catch(e) { error('Added, but could not attach: ' + e.message); }
+    if(mcpTab === 'quick') {
+      if(!mcpPreset) throw new Error('Pick a server first.');
+      const inputs = {}; for(const input of $('mcp-preset-inputs').querySelectorAll('input')) inputs[input.dataset.key] = input.value;
+      const server = await api('mcp/preset', {preset: mcpPreset, inputs, trusted: true});
+      added = [{name: server.name, ok: !server.error, error: server.error, tools: server.tools}];
+    } else if(mcpTab === 'paste') {
+      if(!$('mcp-paste').value.trim()) throw new Error('Paste a config or a command first.');
+      added = await api('mcp/import', {config: $('mcp-paste').value, trusted: true});
+    } else {
+      const lines = id => $(id).value.split('\n').map(x => x.trim()).filter(Boolean), env = {};
+      for(const line of lines('mcp-env')) { const i = line.indexOf('='); if(i < 1) throw new Error('Environment lines must look like KEY=value'); env[line.slice(0, i).trim()] = line.slice(i + 1); }
+      if(!$('mcp-name').value.trim() || !$('mcp-command').value.trim()) throw new Error('Name and command are required.');
+      const server = await api('mcp', {name: $('mcp-name').value.trim(), command: $('mcp-command').value.trim(), args: lines('mcp-args'), env, cwd: $('mcp-cwd').value.trim() || null, timeout: +$('mcp-timeout').value || 30, trusted: true});
+      added = [{name: server.name, ok: !server.error, error: server.error, tools: server.tools}];
     }
-    $('mcp-dialog').close();
+    const connected = added.filter(r => r.ok);
+    if($('mcp-attach').checked && mcpFor && connected.length) {
+      const current = (details?.mcp || []).filter(s => s.attached && !s.from_skill).map(s => s.name);
+      try { updateAgent(await api(`agents/${mcpFor}/mcp`, {servers: [...new Set([...current, ...connected.map(r => r.name)])]})); } catch(e) { error('Added, but could not attach: ' + e.message); }
+    }
+    if(added.every(r => r.ok)) { $('mcp-dialog').close(); toast(added.length === 1 ? `${added[0].name} connected · ${added[0].tools.length} tool${added[0].tools.length === 1 ? '' : 's'}` : `${added.length} servers connected`); }
+    else for(const r of added) { const row = el('p', undefined, 'mcp-result ' + (r.ok ? 'ok' : 'bad')); row.append(el('strong', r.name + ' '), r.ok ? `connected · ${r.tools.length} tools` : r.error); results.append(row); }
   } catch(e) { error(e.message); }
-  finally { $('save-mcp').disabled = false; $('save-mcp').textContent = 'Add server'; scheduleDetails(0); }
+  finally { save.disabled = false; save.textContent = label; scheduleDetails(0); }
 };
 
 /* ---------- Archive page ---------- */
@@ -750,6 +888,54 @@ function renderArchive() {
 $('refresh-workflows-page').onclick = () => $('refresh-workflows').click();
 
 /* ---------- Artifacts page: every regular file any agent produced in its workspace ---------- */
+const FILE_KINDS = {
+  image: ['png','jpg','jpeg','gif','webp','svg','bmp','ico','heic','tif','tiff'],
+  pdf: ['pdf'],
+  sheet: ['csv','tsv','xls','xlsx','ods','numbers'],
+  doc: ['doc','docx','rtf','odt','pages'],
+  slides: ['ppt','pptx','key','odp'],
+  code: ['py','js','ts','tsx','jsx','json','html','htm','css','scss','sh','bash','zsh','go','rs','java','kt','c','h','cpp','hpp','cs','rb','php','swift','yaml','yml','toml','xml','sql','ipynb','r','lua','pl','ini','cfg'],
+  text: ['md','markdown','txt','log','rst','tex','org'],
+  archive: ['zip','tar','gz','tgz','bz2','xz','7z','rar'],
+  audio: ['mp3','wav','m4a','flac','ogg','aac'],
+  video: ['mp4','mov','webm','mkv','avi','m4v'],
+};
+const PAGE = '<path d="M6 2.75h7.5L18.25 7.5v12.25a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V4.25A1.5 1.5 0 0 1 6 2.75z"/><path d="M13.25 2.75V7.5h5"/>';
+const FILE_ICONS = {
+  image: '<rect x="3.25" y="4.25" width="17.5" height="15.5" rx="2.25"/><circle cx="9" cy="9.5" r="1.75"/><path d="m4 17.5 4.75-4.75 3.25 3.25 2.75-2.75 5 5"/>',
+  pdf: PAGE + '<text x="11.4" y="17.4" text-anchor="middle" font-size="5.6" font-weight="700" font-family="-apple-system,Segoe UI,sans-serif" fill="currentColor" stroke="none">PDF</text>',
+  sheet: PAGE + '<path d="M7.5 11.25h8.25M7.5 14.5h8.25M7.5 17.75h8.25M11.6 11.25v6.5"/>',
+  doc: PAGE + '<path d="M7.75 11.5h7M7.75 14.5h7M7.75 17.5h4.5"/>',
+  slides: '<rect x="3.25" y="4.25" width="17.5" height="12" rx="1.75"/><path d="M12 16.25v3.5M8.5 19.75h7"/><path d="M8 12.5l2.5-2.75 2 2 3.5-3.75"/>',
+  code: PAGE + '<path d="m9.5 12.5-2 2.25 2 2.25M13.5 12.5l2 2.25-2 2.25"/>',
+  text: PAGE + '<path d="M7.75 11.5h7.5M7.75 14.25h7.5M7.75 17h5"/>',
+  archive: PAGE + '<path d="M11 3v2h1.5v2H11v2h1.5v2H11"/><rect x="10" y="13" width="3.5" height="4" rx="1"/>',
+  audio: '<path d="M9.5 17.5V6.25l9-2v11"/><circle cx="7.25" cy="17.5" r="2.25"/><circle cx="16.25" cy="15.25" r="2.25"/>',
+  video: '<rect x="3.25" y="6" width="12.5" height="12" rx="2"/><path d="m15.75 10.25 5-3v9.5l-5-3"/>',
+  file: PAGE,
+};
+function fileKind(item) { const ext = fileType(item).toLowerCase(); return Object.keys(FILE_KINDS).find(kind => FILE_KINDS[kind].includes(ext)) || 'file'; }
+function fileIcon(item) {
+  const kind = fileKind(item), tile = el('span', undefined, 'file-icon ' + kind); tile.setAttribute('aria-hidden', 'true');
+  tile.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + FILE_ICONS[kind] + '</svg>';
+  return tile;
+}
+function fileType(item) { const name = item.path.split('/').pop(); return name.includes('.') && !name.startsWith('.') ? name.split('.').pop().slice(0, 6).toUpperCase() : 'FILE'; }
+function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); }
+function timeGroup(ts) {
+  const t = ts * 1000, today = startOfDay(Date.now()), day = 86400000, d = new Date(t), now = new Date();
+  if(t >= today) return 'Today';
+  if(t >= today - day) return 'Yesterday';
+  if(t >= today - 7 * day) return 'Previous 7 days';
+  if(t >= today - 30 * day) return 'Previous 30 days';
+  return d.toLocaleDateString([], d.getFullYear() === now.getFullYear() ? {month: 'long'} : {month: 'long', year: 'numeric'});
+}
+function fileTime(ts) {
+  const t = ts * 1000, d = new Date(t);
+  if(t >= startOfDay(Date.now()) - 86400000) return d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  if(t >= startOfDay(Date.now()) - 7 * 86400000) return d.toLocaleDateString([], {weekday: 'short'}) + ' ' + d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  return d.toLocaleDateString([], {month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric'});
+}
 function size(bytes) { return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB'; }
 function scheduleArtifacts() { clearTimeout(artifactTimer); artifactTimer = setTimeout(loadArtifacts, 500); }
 async function loadArtifacts() {
@@ -763,26 +949,45 @@ function renderArtifacts() {
   $('artifact-count').textContent = all.length + (artifacts?.truncated ? '+' : '');
   const filter = $('artifact-filter'), current = filter.value, names = [...new Set([...agents.map(a => a.id), ...all.map(a => a.agent)])].sort();
   filter.replaceChildren(new Option('All agents', ''), ...names.map(n => new Option(n, n))); filter.value = names.includes(current) ? current : '';
-  const shown = all.filter(a => !filter.value || a.agent === filter.value);
-  $('artifacts-subtitle').textContent = !artifacts ? 'Loading…' : all.length ? `${shown.length} file${shown.length === 1 ? '' : 's'}${filter.value ? ' from ' + filter.value : ' from ' + new Set(all.map(a => a.agent)).size + ' agent' + (new Set(all.map(a => a.agent)).size === 1 ? '' : 's')} · newest first` : 'Files your agents create appear here.';
+  const typeSelect = $('artifact-type'), currentType = typeSelect.value, types = [...new Set(all.map(fileType))].sort();
+  typeSelect.replaceChildren(new Option('All types', ''), ...(all.some(a => a.uploaded) ? [new Option('Uploaded by you', '@uploaded')] : []), ...types.map(t => new Option(t, t)));
+  typeSelect.value = [...typeSelect.options].some(o => o.value === currentType) ? currentType : '';
+  const query = $('artifact-search').value.trim().toLowerCase();
+  const shown = all.filter(a => (!filter.value || a.agent === filter.value)
+    && (!typeSelect.value || (typeSelect.value === '@uploaded' ? a.uploaded : fileType(a) === typeSelect.value))
+    && (!query || a.path.toLowerCase().includes(query) || a.agent.toLowerCase().includes(query)));
+  const filtering = !!(filter.value || typeSelect.value || query);
+  $('artifact-clear').hidden = !filtering;
+  $('artifacts-subtitle').textContent = !artifacts ? 'Loading…' : !all.length ? 'Files your agents create appear here.'
+    : filtering ? `${shown.length} of ${all.length} file${all.length === 1 ? '' : 's'}`
+    : `${all.length} file${all.length === 1 ? '' : 's'} from ${new Set(all.map(a => a.agent)).size} agent${new Set(all.map(a => a.agent)).size === 1 ? '' : 's'}`;
   const grid = $('artifact-grid'); grid.replaceChildren();
   if(!artifacts) { grid.append(el('p', 'Loading artifacts…', 'muted')); return; }
-  if(!shown.length) { grid.append(el('p', all.length ? 'No artifacts from this agent yet.' : 'No artifacts yet. When an agent saves a file in its workspace (with write_file or the shell), it shows up here.', 'muted')); return; }
-  for(const item of shown) {
+  if(!shown.length) { grid.append(el('p', all.length ? 'No files match these filters.' : 'No artifacts yet. When an agent saves a file in its workspace (with write_file or the shell), it shows up here.', 'muted')); return; }
+  const groups = new Map();
+  for(const item of [...shown].sort((a, b) => b.modified - a.modified)) { const label = timeGroup(item.modified); if(!groups.has(label)) groups.set(label, []); groups.get(label).push(item); }
+  for(const [label, items] of groups) {
+    const head = el('h2', undefined, 'time-group'); head.append(el('span', label), el('span', String(items.length), 'time-count')); grid.append(head);
+    for(const item of items) {
     const card = el('button', undefined, 'artifact-card'); card.setAttribute('role', 'listitem'); card.title = 'Open ' + item.agent + ' / ' + item.path;
-    const ext = item.path.includes('.') ? item.path.split('.').pop().slice(0, 6).toUpperCase() : 'FILE';
-    card.append(el('span', ext + (item.uploaded ? ' · UPLOADED' : ''), 'artifact-type'), el('span', item.path, 'artifact-path'), el('span', item.agent + ' · ' + size(item.bytes) + ' · ' + new Date(item.modified * 1000).toLocaleString([], {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}), 'artifact-meta'));
+    const ext = fileType(item);
+    const body = el('span', undefined, 'artifact-text');
+    const meta = el('span', undefined, 'artifact-meta'); meta.append(el('span', ext, 'artifact-ext'), ' · ' + item.agent + ' · ' + size(item.bytes) + ' · ' + fileTime(item.modified));
+    body.append(el('span', item.path.split('/').pop(), 'artifact-path'), ...(item.path.includes('/') ? [el('span', item.path.slice(0, item.path.lastIndexOf('/') + 1), 'artifact-dir')] : []), meta);
+    card.append(fileIcon(item), body);
+    if(item.uploaded) card.append(el('span', 'Uploaded', 'pill off artifact-badge'));
     card.onclick = () => openArtifact(item); grid.append(card);
+    }
   }
   if(artifacts.truncated) grid.append(el('p', 'Some workspaces have more files than shown.', 'muted'));
 }
 function closeViewer() {
   if(viewerUrl) URL.revokeObjectURL(viewerUrl); viewerUrl = null; openItem = null;
-  $('artifact-viewer').hidden = true; $('artifact-grid').hidden = false; $('artifact-body').replaceChildren();
+  $('artifact-viewer').hidden = true; $('artifact-grid').hidden = false; document.querySelector('.artifact-filters').hidden = false; $('artifact-body').replaceChildren();
 }
 async function openArtifact(item) {
   closeViewer(); openItem = item;
-  $('artifact-grid').hidden = true; $('artifact-viewer').hidden = false;
+  $('artifact-grid').hidden = true; document.querySelector('.artifact-filters').hidden = true; $('artifact-viewer').hidden = false;
   $('artifact-name').textContent = item.agent + ' / ' + item.path; $('artifact-download').removeAttribute('href');
   $('artifact-body').replaceChildren(el('p', 'Loading…', 'muted'));
   try {
@@ -803,6 +1008,20 @@ async function openArtifact(item) {
 $('artifact-back').onclick = () => { closeViewer(); renderArtifacts(); };
 $('refresh-artifacts').onclick = loadArtifacts;
 $('artifact-filter').onchange = renderArtifacts;
+$('artifact-type').onchange = renderArtifacts;
+$('artifact-search').oninput = renderArtifacts;
+$('artifact-search').onkeydown = e => { if(e.key === 'Escape') { $('artifact-search').value = ''; renderArtifacts(); } };
+$('artifact-clear').onclick = () => { $('artifact-search').value = ''; $('artifact-filter').value = ''; $('artifact-type').value = ''; renderArtifacts(); $('artifact-search').focus(); };
 if(pageFromHash() !== 'agent') showPage(pageFromHash());
+/* ---------- Theme ---------- */
+function currentTheme() { return document.documentElement.getAttribute('data-theme') || 'system'; }
+function applyTheme(choice) {
+  if(choice === 'system') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', choice);
+  try { if(choice === 'system') localStorage.removeItem('orcha-theme'); else localStorage.setItem('orcha-theme', choice); } catch(_) {}
+  for(const b of document.querySelectorAll('[data-theme-choice]')) b.setAttribute('aria-pressed', String(b.dataset.themeChoice === choice));
+  const meta = document.querySelector('meta[name="theme-color"]'); if(meta) meta.content = getComputedStyle(document.body).backgroundColor;
+}
+for(const b of document.querySelectorAll('[data-theme-choice]')) b.onclick = () => applyTheme(b.dataset.themeChoice);
+applyTheme(currentTheme());
 if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 connect();

@@ -192,7 +192,8 @@ def agent_details(daemon, agent_id):
     policy_state = daemon.permissions.public(state)
     attached = set(state.get("mcp_servers") or []) | set(skill.get("mcp_servers", []))
     tools = [{"name": t.name, "description": t.description, "server": t.server or None, "effective": policy_state["effective_tools"].get(t.name),
-              "override": policy_state["policy"]["tools"].get(t.name)} for t in daemon.tools.entries.values()
+              "override": policy_state["policy"]["tools"].get(t.name),
+              "blocked_by": daemon.permissions.blocked_by(state, t)} for t in daemon.tools.entries.values()
              if not t.server or t.server in attached]
     return {
         "agent": daemon.public(state),

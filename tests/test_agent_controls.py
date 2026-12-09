@@ -103,3 +103,83 @@ def test_details_modes_and_controls_api(tmp_path):
     with TestClient(remote, base_url="http://10.0.0.5", client=("10.0.0.9", 50000)) as client:
         response = client.post("/api/mcp", json={"name": "x", "command": "sh", "trusted": True}, headers={"Authorization": "Bearer t"})
         assert response.status_code == 403
+
+
+def test_mcp_paste_formats_and_launcher_resolution(tmp_path, monkeypatch):
+    import json as _json
+    import os
+    import sys as _sys
+    from orcha.mcp import launch, parse_import
+    claude = parse_import(_json.dumps({"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "env": {"DEBUG": True}}}}))
+    assert claude["files"]["args"][-1] == "/tmp"
+    assert list(parse_import('{"servers": {"My Server.v2": {"type": "stdio", "command": "node"}}}')) == ["My-Server-v2"]
+    assert list(parse_import("npx -y @modelcontextprotocol/server-memory")) == ["memory"]
+    assert parse_import("TOKEN=abc uvx mcp-server-fetch")["fetch"]["env"] == {"TOKEN": "abc"}
+    for bad in ('{"mcpServers": {"r": {"url": "https://example.com/mcp"}}}', "{nope", "   "):
+        with pytest.raises(ValueError):
+            parse_import(bad)
+    # A launcher found only on the operator's PATH (like nvm's npx) resolves, and its folder is on the server's PATH.
+    bin_dir = tmp_path / "nvm-bin"
+    bin_dir.mkdir()
+    tool = bin_dir / "fake-npx"
+    tool.write_text("#!/bin/sh\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    command, env = launch({"command": "fake-npx"})
+    assert command == str(tool) and env["PATH"].split(os.pathsep)[0] == str(bin_dir)
+    from orcha.mcp import MCPError
+    with pytest.raises(MCPError, match="not found"):
+        launch({"command": "definitely-not-installed-xyz"})
+
+
+def test_mcp_import_endpoint_adds_and_reports(tmp_path):
+    import json as _json
+    app = create_app(Config(data_dir=str(tmp_path)), lambda _: Echo())
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        good = server_config()
+        pasted = _json.dumps({"mcpServers": {"echo": {"command": good["command"], "args": good["args"]},
+                                             "broken": {"command": "definitely-not-installed-xyz"}}})
+        assert client.post("/api/mcp/import", json={"config": pasted}).status_code == 400  # trust required
+        results = {r["name"]: r for r in client.post("/api/mcp/import", json={"config": pasted, "trusted": True}).json()}
+        assert results["echo"]["ok"] and results["echo"]["tools"] == ["mcp_echo_echo"]
+        assert not results["broken"]["ok"] and "not found" in results["broken"]["error"]
+        again = client.post("/api/mcp/import", json={"config": pasted, "trusted": True}).json()
+        assert again[0]["name"] == "echo-2"  # never overwrites an existing server
+        presets = client.get("/api/mcp/presets").json()
+        assert {p["id"] for p in presets} >= {"filesystem", "fetch", "memory"} and all("ready" in p for p in presets)
+        assert client.post("/api/mcp/preset", json={"preset": "filesystem", "trusted": True}).status_code == 400  # folder required
+
+
+async def test_default_model_setting_and_mid_session_switch(tmp_path):
+    seen = []
+
+    class Recorder(Echo):
+        async def complete(self, messages, tools, emit):
+            return await super().complete(messages, tools, emit)
+
+    def factory(cfg):
+        seen.append(cfg.model)
+        return Recorder()
+
+    daemon = Daemon(Config(data_dir=str(tmp_path)), factory)
+    await daemon.start()
+    daemon.spawn("a")
+    daemon.spawn("b", model={"model": "pinned:1b"})
+    daemon.set_default_model("better:8b")
+    assert daemon.public(daemon.store.get("agents", "a"))["model"] == "better:8b"
+    assert daemon.public(daemon.store.get("agents", "b"))["model"] == "pinned:1b"
+    # Switching applies at the next model call; None returns the agent to the default.
+    daemon.set_model("a", "other:3b")
+    daemon.message("a", "go")
+    await until(lambda: daemon.store.get("agents", "a")["status"] == "Sleeping")
+    assert seen[-1] == "other:3b"
+    daemon.set_model("a", None)
+    assert daemon.public(daemon.store.get("agents", "a"))["model_follows_default"] is True
+    await daemon.close()
+    # The default survives a restart without editing config.json.
+    daemon = Daemon(Config(data_dir=str(tmp_path)), factory)
+    await daemon.start()
+    assert daemon.config.model.model == "better:8b"
+    with pytest.raises(ValueError):
+        daemon.set_default_model("  ")
+    await daemon.close()

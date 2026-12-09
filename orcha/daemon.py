@@ -22,6 +22,7 @@ class Daemon:
     def __init__(self, config, client_factory=make_client):
         self.config = config
         self.store = Store(config.data_dir)
+        self.load_settings()
         self.client_factory = client_factory
         self.runners = {}
         self.stopping = set()
@@ -39,6 +40,28 @@ class Daemon:
         self.notifications = Notifications(self)
         self.schedules = Schedules(self)
 
+    def settings_path(self):
+        return self.store.root / "settings.json"
+
+    def load_settings(self):
+        try:
+            value = json.loads(self.settings_path().read_text())
+        except (OSError, ValueError):
+            return
+        if isinstance(value, dict) and isinstance(value.get("default_model"), str) and value["default_model"].strip():
+            self.config.model = self.config.model.override({"model": value["default_model"].strip()})
+
+    def set_default_model(self, model):
+        """Operator choice saved beside the agents; config.json stays untouched."""
+        from .store import atomic_json
+        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+            raise ValueError("Choose a model name between 1 and 256 characters")
+        self.config.model = self.config.model.override({"model": model.strip()})
+        atomic_json(self.settings_path(), {"default_model": model.strip()})
+        for state in self.store.all("agents"):
+            self.publish(state["id"], "status", self.public(state))
+        return {"default_model": self.config.model.model}
+
     def workdir(self, agent_id):
         path = self.store.directory("agents", agent_id) / "work"
         path.mkdir(exist_ok=True, mode=0o700)
@@ -50,6 +73,7 @@ class Daemon:
         return {key: state.get(key) for key in ("id", "kind", "status", "hand", "error", "wake_at", "created_at", "revision", "last_active", "archived_at")} | {
             "paused": bool(state.get("paused")), "archived": bool(state.get("archived")), "mcp_servers": state.get("mcp_servers") or [],
             "model": self.config.model.override(state["model"]).model,
+            "model_follows_default": "model" not in (state["model"] or {}),
             "model_provider": self.config.model.override(state["model"]).provider,
             "pending_messages": len(state["inbox"]), "turn_count": len(state["turns"]),
             "skill": (state.get("skill") or {}).get("name"),
@@ -208,12 +232,15 @@ class Daemon:
         return self.public(state)
 
     def set_model(self, agent_id, model):
-        if not isinstance(model, str) or not model.strip() or len(model) > 256:
+        """Takes effect at the agent's next model call, so it can change mid-session. None follows the default."""
+        if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 256):
             raise ValueError("Choose a model name between 1 and 256 characters")
         state = self.store.get("agents", agent_id)
-        override = {**state["model"], "model": model.strip()}
+        override = {k: v for k, v in state["model"].items() if k != "model"}
+        if model is not None:
+            override["model"] = model.strip()
         self.config.model.override(override)
-        state = self.store.update("agents", agent_id, "model_changed", lambda s: s.update(model=override), {"model": model.strip()})
+        state = self.store.update("agents", agent_id, "model_changed", lambda s: s.update(model=override), {"model": model.strip() if model else None})
         self.publish(agent_id, "status", self.public(state))
         return self.public(state)
 

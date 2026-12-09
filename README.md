@@ -94,6 +94,8 @@ Choose **Model ▾** on an agent to change its model, or select one in **New age
 
 Add a `Tool(name, description, parameters, handler, replay_safe)` to `daemon.tools`; the agent loop does not change. Replay-safe means safely repeatable after a crash, not merely read-only in normal use.
 
+**Theme.** System, Light or Dark from the switch in the top bar; the choice is remembered in the browser.
+
 **Attachments.** Attach files to a message with the paperclip, drag and drop, or paste (up to 10 files, 10 MiB each). They are saved in the agent's working directory under `uploads/` (never overwriting an existing file) and the message lists their paths, so the agent reads them with `read_file` or the shell. Agents use text-only model APIs, so images and PDFs are available as files, not seen as pictures. Uploads show on the Artifacts page marked *Uploaded*. API: `POST /api/agents/{id}/attachments?name=…` with the raw file bytes.
 
 **Agent panel.** Selecting an agent opens its details on the right:
@@ -103,7 +105,7 @@ Add a `Tool(name, description, parameters, handler, replay_safe)` to `daemon.too
 - **Model:** the current model with **Change**, and a context-window meter (an estimate of tokens in memory against the model's window, and whether older work has been summarized).
 - **Permission mode:** *Auto*, *Ask before changes* (asks before `write_file`, `run_shell` and `spawn_agent`) or *Read only*. Custom rules show as *Custom*. **Advanced** opens the full permissions editor.
 - **Tools:** every tool with a per-tool *Allow* / *Ask first* / *Off* rule.
-- **MCP servers:** attach or detach servers for this agent, or **+ Add** a stdio MCP server. Adding starts a host process, so it is accepted only from this computer (not over a remote token) and requires confirming you trust it. Added servers are saved in the data directory and reconnect on restart. Child agents inherit their parent's attached servers.
+- **MCP servers:** attach or detach servers for this agent, or **+ Add** one: *Quick add* official servers (filesystem, memory, sequential-thinking, fetch, git, time), *Paste config* (the standard `mcpServers` JSON from a server's README, VS Code `servers`, or a command line such as `npx -y @modelcontextprotocol/server-memory`), or *Manual*. Launchers like `npx` and `uvx` are found on your own PATH (including nvm), and a missing one gets an install hint. Remote (URL) servers are not supported yet. Adding starts a host process, so it is accepted only from this computer (not over a remote token) and requires confirming you trust it. Added servers are saved in the data directory and reconnect on restart. Child agents inherit their parent's attached servers.
 - **Run history:** each run with its trigger, outcome, steps, tools used and reply.
 
 Access changes need the agent to be paused or idle, so a running turn never changes permissions partway through.
@@ -113,9 +115,9 @@ Access changes need the agent to be paused or idle, so a running turn never chan
 **Sidebar sections.** The bottom of the left sidebar opens full pages:
 
 - **Schedules** – run a task on a timetable, like cron. Pick an agent, write the task, and choose *once at a date/time*, *every N minutes*, *hourly*, *daily*, *weekdays*, *weekly on chosen days*, *monthly*, or a custom 5-field cron expression. The form previews the next run times. Each run is delivered to the agent's inbox with a deterministic message ID (never twice for the same due time). A run missed while the daemon was off is delivered once on startup. Times use the daemon host's local clock. Pause, resume, edit, delete or *Run now*.
-- **Notifications** – a durable feed of approvals needed, questions, errors, finished tasks, replies and schedule runs, with unread counts, filters and optional desktop alerts.
+- **Notifications** – only what needs you: tool approvals, agent questions, permission blocks, errors and failed schedule runs. Ordinary replies and successful runs do not notify. Unread counts, filters and optional desktop alerts.
 - **Approvals** – every pending tool approval across agents with *Approve once* / *Deny* (or *Retry* / *Skip* for blocked and interrupted tools), plus a history of past decisions.
-- **Models** – the configured provider, default model and limits, each agent's model with a *Change model* button, and the provider's available models.
+- **Models** – a catalog of the provider's models (size, parameters and quantization for Ollama) with a check mark on the default. *Set as default* is saved in the data directory (config.json is not edited); agents following the default switch with it. Each agent's model can be changed here or from its panel at any time, taking effect from its next step.
 - **Workflows** – multi-agent ledgers (also shown on the right when no agent panel is open).
 - **Archive** – archived agents, ready to restore.
 - **Search** – case-insensitive search across every agent's full journal (messages, replies and tool results from all past sessions, not only what is on screen) and the contents of their artifact files.

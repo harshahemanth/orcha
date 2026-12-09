@@ -187,11 +187,8 @@ class Schedules:
             s["next_run"] = self.upcoming(s)
         state = self.publish(self.daemon.store.update("schedules", schedule_id, "ran", change, record))
         notes = getattr(self.daemon, "notifications", None)
-        if notes:
-            if record["status"] == "sent":
-                notes.add("schedule", f"Schedule “{state['name']}” ran", f"Sent to {state['agent']}.", agent=state["agent"], ref=schedule_id)
-            else:
-                notes.add("error", f"Schedule “{state['name']}” failed", record["error"], agent=state["agent"], ref=schedule_id)
+        if notes and record["status"] != "sent":
+            notes.add("error", f"Schedule “{state['name']}” failed", record["error"], agent=state["agent"], ref=schedule_id)
         return state
 
     async def start(self):
