@@ -118,12 +118,21 @@ class AgentRunner:
         secret = uuid.uuid4().hex
         self.daemon.cli_secrets[self.id] = secret
         self.update("tool_intent", lambda s: s["pending"].update(intent={"id": pending["id"], "name": state["engine"].replace("-", "_") + "_run", "args": {"prompt": prompt[:2000]}}))
+        self.cli_started = False
         try:
             messages, usage = await run_engine(state["engine"], self, self.state(), prompt, secret)
-        except Exception:
-            # The run did not finish: nothing ambiguous is left behind for a retry, so clear the intent.
-            self.update("cli_failed", lambda s: s["pending"].update(intent=None))
-            raise
+        except Exception as exc:
+            if not self.cli_started:
+                # Failed before the CLI ran (not installed, bad config): no side effects, so a plain error is safe to wake.
+                self.update("cli_failed", lambda s: s["pending"].update(intent=None))
+                raise
+            # The CLI ran and may have changed files before failing. Keep the intent so the run is never
+            # replayed silently: the operator chooses retry or skip, as for any interrupted tool.
+            from .engines import ENGINES
+            reason = f"The {ENGINES[state['engine']]['name']} run failed after it started and may have changed files: {exc}"
+            self.update("uncertain_tool", lambda s: s.update(status="Blocked", error=str(exc)[:1000],
+                                                              hand={"kind": "uncertain_tool", "reason": reason[:1500], "tool": s["pending"]["intent"]}))
+            return
         finally:
             self.daemon.cli_secrets.pop(self.id, None)
             self.daemon.cancel_cli_approvals(self.id)

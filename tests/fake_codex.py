@@ -15,6 +15,12 @@ if os.environ.get("FAKE_CODEX_LOG"):
 prompt = args[-1]
 thread = args[-2] if args[1] == "resume" else str(uuid.uuid4())
 emit = lambda e: print(json.dumps(e), flush=True)
+if "WRITE_THEN_FAIL" in prompt:
+    with open("side-effect.txt", "a") as f:
+        f.write("written\n")
+    emit({"type": "thread.started", "thread_id": thread})
+    emit({"type": "turn.failed", "error": {"message": "crashed after writing"}})
+    sys.exit(1)
 if "FAIL" in prompt:
     emit({"type": "turn.failed", "error": {"message": "quota exceeded"}})
     sys.exit(1)

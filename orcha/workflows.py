@@ -173,19 +173,31 @@ class Workflows:
                     step["status"] = "offering"
                     self.save(state, "offer_prepared", {"step": step_id})
                 # Persisted outbox plus idempotent spawn/delivery closes crash windows.
-                if step.get("task"):
-                    name = "wf-" + step_id[:20] + "-" + step["offer_id"][:12]
-                    task = step["task"]
-                    await self.daemon.tools.call(state["owner"], "spawn_agent", {
-                        "name": name, "prompt": task.get("prompt", ""), "kind": "task",
-                        **({"model": task["model"]} if task.get("model") else {}),
-                        **({"skill": task["skill"]} if task.get("skill") else {})}, step["offer_id"])
-                    step["assigned_agent"] = name
-                else:
-                    step["assigned_agent"] = step["agent"]
-                offer = {"workflow": workflow_id, "step": step_id, "offer_id": step["offer_id"], "description": step.get("description", step_id)}
-                self.daemon.permissions.can_message(state["owner"], step["assigned_agent"])
-                self.daemon.message(step["assigned_agent"], "Optional workflow offer. You may accept or decline with workflow_decide. After doing accepted work, explicitly record done.\n" + json.dumps(offer), sender="workflow:" + workflow_id, message_id="offer-" + step["offer_id"])
+                # A failed offer (archived/unknown agent, peer policy, agent limit) parks only this step;
+                # reconcile() parks its descendants and independent branches keep going.
+                try:
+                    if step.get("task"):
+                        name = "wf-" + step_id[:20] + "-" + step["offer_id"][:12]
+                        task = step["task"]
+                        await self.daemon.tools.call(state["owner"], "spawn_agent", {
+                            "name": name, "prompt": task.get("prompt", ""), "kind": "task",
+                            **({"model": task["model"]} if task.get("model") else {}),
+                            **({"skill": task["skill"]} if task.get("skill") else {})}, step["offer_id"])
+                        step["assigned_agent"] = name
+                    else:
+                        step["assigned_agent"] = step["agent"]
+                    offer = {"workflow": workflow_id, "step": step_id, "offer_id": step["offer_id"], "description": step.get("description", step_id)}
+                    self.daemon.permissions.can_message(state["owner"], step["assigned_agent"])
+                    self.daemon.message(step["assigned_agent"], "Optional workflow offer. You may accept or decline with workflow_decide. After doing accepted work, explicitly record done.\n" + json.dumps(offer), sender="workflow:" + workflow_id, message_id="offer-" + step["offer_id"])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    state = self.daemon.store.get("workflows", workflow_id)
+                    step = next(s for s in state["steps"] if s["id"] == step_id)
+                    step.update(status="parked", retryable=True, assigned_agent=None,
+                                reason=f"Offer failed: {exc}" if str(exc) else f"Offer failed: {type(exc).__name__}")
+                    self.save(state, "offer_failed", {"step": step_id, "error": str(exc)})
+                    continue
                 step["status"] = "offered"
                 self.save(state, "offered", {"step": step_id, "agent": step["assigned_agent"]})
         except asyncio.CancelledError:
@@ -211,7 +223,7 @@ class Workflows:
         transitions = {("offered", "accept"): "accepted", ("offered", "decline"): "declined", ("accepted", "decline"): "declined", ("accepted", "done"): "done"}
         if decision == "retry_gate":
             if (actor is not None and actor != state["owner"]) or step["status"] != "parked" or not step.get("retryable"):
-                raise ValueError("Only owner/operator can explicitly retry a failed/interrupted gate")
+                raise ValueError("Only the owner or operator can retry a parked step (failed gate or failed offer)")
             step.update(status="pending", reason=None, retryable=False)
             # Restore only descendants parked by dependency, never a declined offer.
             for descendant in state["steps"]:

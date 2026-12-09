@@ -80,3 +80,32 @@ async def test_cycle_rejected_and_kill_does_not_command_agent(tmp_path):
         assert daemon.store.get("agents", "worker")["status"] == before
     finally:
         await daemon.close()
+
+
+async def test_failed_offer_parks_only_its_branch(tmp_path):
+    daemon = await setup(tmp_path)
+    try:
+        daemon.spawn("gone")
+        await daemon.archive("gone")  # Archived agents refuse messages, so offering to it fails.
+        ledger = daemon.workflows
+        ledger.create({"id": "flow", "owner": "owner", "steps": [
+            {"id": "blocked", "agent": "gone"}, {"id": "after_blocked", "agent": "worker"},
+            {"id": "independent", "agent": "worker"}, {"id": "also_independent", "agent": "worker"}],
+            "edges": [["blocked", "after_blocked"]]})
+        steps = lambda: {s["id"]: s for s in daemon.store.get("workflows", "flow")["steps"]}
+        await until(lambda: steps()["independent"]["status"] == "offered" and steps()["also_independent"]["status"] == "offered")
+        s = steps()
+        assert s["blocked"]["status"] == "parked" and "archived" in s["blocked"]["reason"] and s["blocked"]["retryable"]
+        assert s["after_blocked"]["status"] == "parked" and s["after_blocked"]["reason"] == "Upstream branch parked: blocked"
+        # The independent workers can finish and the ledger records it.
+        for step in ("independent", "also_independent"):
+            ledger.decide("flow", step, "accept", actor="worker")
+            ledger.decide("flow", step, "done", actor="worker")
+        assert {k: v["status"] for k, v in steps().items()} == {"blocked": "parked", "after_blocked": "parked", "independent": "done", "also_independent": "done"}
+        # Restoring the agent and retrying re-offers the parked branch.
+        daemon.unarchive("gone")
+        ledger.decide("flow", "blocked", "retry_gate")
+        await until(lambda: steps()["blocked"]["status"] == "offered")
+        assert steps()["after_blocked"]["status"] == "pending"
+    finally:
+        await daemon.close()

@@ -16,6 +16,12 @@ if log:
 prompt = args[args.index("-p") + 1]
 session = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
 model = args[args.index("--model") + 1] if "--model" in args else "claude-sonnet-5-5"
+if "WRITE_THEN_FAIL" in prompt:
+    with open("side-effect.txt", "a") as f:
+        f.write("written\n")
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": session, "model": model, "tools": ["Write"]}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "crashed after writing", "session_id": session}), flush=True)
+    sys.exit(1)
 if "FAIL" in prompt:
     print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "boom", "session_id": session}))
     sys.exit(1)

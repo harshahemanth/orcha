@@ -145,7 +145,7 @@ function renderWorkflows() { for(const target of [$('workflows'), $('workflow-pa
 function renderWorkflowsInto(target) {
   target.replaceChildren();
   for(const workflow of workflows) { const card = el('div', undefined, 'workflow'); card.append(el('strong', workflow.id + ' · ' + workflow.status));
-    for(const step of workflow.steps) {card.append(el('p', step.id + ' · ' + step.status + (step.reason ? '\n' + step.reason : ''))); const decisions = step.status === 'offered' ? ['accept','decline'] : step.status === 'accepted' ? ['done','decline'] : step.status === 'parked' && step.retryable ? ['retry_gate'] : []; for(const decision of decisions) {const button = el('button', decision === 'retry_gate' ? 'Retry gate' : decision); button.onclick = async () => {try {await api(`workflows/${workflow.id}/steps/${step.id}`, {decision});} catch(e) {error(e.message);}}; card.append(button);} }
+    for(const step of workflow.steps) {card.append(el('p', step.id + ' · ' + step.status + (step.reason ? '\n' + step.reason : ''))); const decisions = step.status === 'offered' ? ['accept','decline'] : step.status === 'accepted' ? ['done','decline'] : step.status === 'parked' && step.retryable ? ['retry_gate'] : []; for(const decision of decisions) {const button = el('button', decision === 'retry_gate' ? 'Retry' : decision); button.onclick = async () => {try {await api(`workflows/${workflow.id}/steps/${step.id}`, {decision});} catch(e) {error(e.message);}}; card.append(button);} }
     target.append(card);
   }
   if(!workflows.length) target.append(el('p', 'No active ledgers.', 'muted'));

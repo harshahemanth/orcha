@@ -225,10 +225,10 @@ async def test_claude_code_agent_runs_resumes_and_records(tmp_path, monkeypatch)
         tools = _json.loads(log.read_text().splitlines()[-1])
         listed = tools[tools.index("--tools") + 1].split(",")
         assert "Write" not in listed and "Bash" not in listed and "Read" in listed
-        # Errors surface on the agent.
+        # A failure after the CLI started is surfaced as an interrupted run (retry/skip), never replayed by Wake.
         daemon.message("cc", "please FAIL")
-        await until(lambda: daemon.store.get("agents", "cc")["status"] == "Error", 10)
-        assert "boom" in daemon.store.get("agents", "cc")["error"]
+        await until(lambda: (daemon.store.get("agents", "cc")["hand"] or {}).get("kind") == "uncertain_tool", 10)
+        assert "boom" in daemon.store.get("agents", "cc")["hand"]["reason"]
         details = __import__("orcha.insights", fromlist=["x"]).agent_details(daemon, "cc")
         assert details["engine"]["cost_usd"] > 0 and details["context"]["limit_tokens"] == 1000000
     finally:
@@ -294,8 +294,8 @@ async def test_codex_agent_runs_in_its_sandbox_and_resumes(tmp_path, monkeypatch
         public = daemon.public(daemon.store.get("agents", "cx"))
         assert public["engine"] == "codex" and public["model"] == "gpt-test"
         daemon.message("cx", "please FAIL")
-        await until(lambda: daemon.store.get("agents", "cx")["status"] == "Error", 10)
-        assert "quota exceeded" in daemon.store.get("agents", "cx")["error"]
+        await until(lambda: (daemon.store.get("agents", "cx")["hand"] or {}).get("kind") == "uncertain_tool", 10)
+        assert "quota exceeded" in daemon.store.get("agents", "cx")["hand"]["reason"]
         details = __import__("orcha.insights", fromlist=["x"]).agent_details(daemon, "cx")
         assert details["engine"]["name"] == "Codex" and details["engine"]["permission_mode"] == "read-only"
     finally:
@@ -377,5 +377,52 @@ async def test_effort_is_passed_to_each_cli(tmp_path, monkeypatch):
         daemon.message("cc", "again")
         await until(lambda: len(log.read_text().splitlines()) == 2 and daemon.store.get("agents", "cc")["status"] == "Sleeping", 10)
         assert "--effort" not in _json.loads(log.read_text().splitlines()[-1])
+    finally:
+        await daemon.close()
+
+
+@pytest.mark.parametrize("engine", ["claude-code", "codex"])
+async def test_cli_failure_after_start_uses_retry_skip_not_replay(tmp_path, monkeypatch, engine):
+    from pathlib import Path as _P
+    config, _ = fake_claude_config(tmp_path, monkeypatch)
+    config.engines["codex"] = {"command": str(_P(__file__).with_name("fake_codex.py"))}
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("w", engine=engine)
+        target = daemon.workdir("w") / "side-effect.txt"
+        daemon.message("w", "please WRITE_THEN_FAIL")
+        await until(lambda: daemon.store.get("agents", "w")["status"] in ("Blocked", "Error"), 10)
+        state = daemon.store.get("agents", "w")
+        # The run may have changed files, so it must not be replayable by Wake.
+        assert state["status"] == "Blocked" and state["hand"]["kind"] == "uncertain_tool"
+        assert "crashed after writing" in state["hand"]["reason"] and state["pending"]["intent"]
+        assert target.read_text() == "written\n"
+        with pytest.raises(ValueError):
+            daemon.wake_agent("w")
+        # Skip: nothing runs again and the agent settles.
+        daemon.answer("w", "Already handled", action="skip")
+        await until(lambda: daemon.store.get("agents", "w")["status"] == "Sleeping", 10)
+        assert target.read_text() == "written\n" and daemon.store.get("agents", "w")["pending"] is None
+        # Retry is an explicit operator choice and runs the job once more.
+        daemon.message("w", "again WRITE_THEN_FAIL")
+        await until(lambda: (daemon.store.get("agents", "w")["hand"] or {}).get("kind") == "uncertain_tool", 10)
+        daemon.answer("w", "Run it again", action="retry")
+        await until(lambda: target.read_text().count("written") == 3 and (daemon.store.get("agents", "w")["hand"] or {}).get("kind") == "uncertain_tool", 10)
+    finally:
+        await daemon.close()
+
+
+async def test_cli_failure_before_start_is_a_plain_error(tmp_path, monkeypatch):
+    config, _ = fake_claude_config(tmp_path, monkeypatch)
+    daemon = Daemon(config, lambda _: Echo())
+    await daemon.start()
+    try:
+        daemon.spawn("w", engine="claude-code")
+        daemon.config.engines["claude-code"] = {"command": str(tmp_path / "missing-claude")}
+        daemon.message("w", "hello")
+        await until(lambda: daemon.store.get("agents", "w")["status"] == "Error", 10)
+        state = daemon.store.get("agents", "w")
+        assert "not installed" in state["error"] and not state["pending"]["intent"] and state["hand"] is None
     finally:
         await daemon.close()

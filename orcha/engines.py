@@ -124,6 +124,7 @@ async def run_claude(runner, state, prompt, secret):
     process = await asyncio.create_subprocess_exec(*argv, cwd=str(daemon.workdir(state["id"])), env=child_env(),
                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                                                    stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024, start_new_session=True)
+    runner.cli_started = True
     messages, pending_tools, result, stderr = [], {}, None, bytearray()
 
     async def drain_stderr():
@@ -250,6 +251,7 @@ async def run_codex(runner, state, prompt, secret=None):
     process = await asyncio.create_subprocess_exec(*argv, cwd=str(daemon.workdir(state["id"])), env=child_env(),
                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                                                    stderr=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024, start_new_session=True)
+    runner.cli_started = True
     messages, finals, usage, failure, stderr = [], [], {}, None, bytearray()
 
     async def drain_stderr():
